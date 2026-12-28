@@ -1,0 +1,14 @@
+Scalar API Reference (referencia interactiva de /docs), servida desde el binario.
+
+Paquete:    @scalar/api-reference 1.89.0 (npm, registry.npmjs.org)
+Archivo:    dist/browser/standalone.js -> standalone.js (sin modificar)
+Integridad del tarball (npm, sha512):
+            XhE2ze3fQqcJpnBb9BHLjePo5B8lqVRuFuS9Z6/bKBOK4toMwD8ifqPw+yfIK8P5htlOoG23rBTPYNl5SHL3rA==
+sha256 de standalone.js:
+            022dce79c4b43771ac3cc1e2e258c6c6267eab683aaa00369e9a358aa7ba1ecd
+Licencia:   MIT (ver LICENSE). Avisos de terceros incluidos en el paquete: THIRD_PARTY_NOTICES
+            (pbkit, Apache-2.0).
+
+Actualizar: descargar el tarball de la nueva versión, verificar su integridad con la
+del registro, copiar dist/browser/standalone.js, LICENSE y THIRD_PARTY_NOTICES, y
+actualizar este archivo.

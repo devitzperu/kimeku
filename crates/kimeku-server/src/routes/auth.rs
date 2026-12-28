@@ -3,11 +3,16 @@
 //! - Login con email y contraseña (Argon2id; los hashes bcrypt de la v0 se verifican y
 //!   se rehacen con Argon2id). Si el usuario no existe se verifica igualmente contra un
 //!   hash ficticio para igualar tiempos. Las cuentas desactivadas y de servicio no inician sesión.
-//! - Límite de intentos en memoria por `IP + email` (ver [`crate::auth::rate_limit`]; es
-//!   **por instancia**). Responde 429 con `Retry-After`.
+//! - Límite de intentos en memoria por `IP + email` y, aparte, por cuenta (ver
+//!   [`crate::auth::rate_limit`]; es **por instancia**). Responde 429 con `Retry-After`.
+//!   Detrás de un proxy inverso, declararlo en `trusted_proxies` (ver [`ClientIp`]).
+//! - Todo cálculo de hash pasa por el semáforo global de contraseñas: si está saturado,
+//!   503 con `Retry-After` (ver [`kimeku_core::password`]).
 //! - Registro abierto solo con `KIMEKU_OPEN_SIGNUP=true` (crea `VIEWER`). El primer
 //!   administrador lo crea el CLI (`kimeku user create --admin`), nunca el registro.
-//! - Invitaciones: token de un solo uso con caducidad; en la BD solo su SHA-256.
+//! - Invitaciones: token de un solo uso con caducidad; en la BD solo su SHA-256. Solo
+//!   valen mientras quien invitó siga siendo ADMIN activo de la organización. Límite de
+//!   peticiones por IP en consultar/aceptar; el token se valida antes de calcular el hash.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -19,7 +24,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use kimeku_authz::{Action, Principal, Resource, Role, can};
-use kimeku_core::password::{Verification, verify_password};
+use kimeku_core::password::{Verification, verify_password_async};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -213,10 +218,9 @@ fn new_user_principal(
     }
 }
 
+/// Verifica fuera del hilo async, limitado por el semáforo global (503 si está saturado).
 async fn verify_blocking(password: String, hash: String) -> AppResult<Verification> {
-    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
-        .await
-        .map_err(|e| AppError::Internal(e.into()))
+    Ok(verify_password_async(password, hash).await?)
 }
 
 // ───────────────────────── Login / logout / perfil ─────────────────────────
@@ -231,6 +235,7 @@ type LoginRow = (String, Option<String>, bool, bool);
         (status = 400, body = ErrorBody),
         (status = 401, description = "Credenciales inválidas", body = ErrorBody),
         (status = 429, description = "Demasiados intentos (cabecera Retry-After)", body = ErrorBody),
+        (status = 503, description = "Servidor ocupado calculando contraseñas (Retry-After)", body = ErrorBody),
     )
 )]
 async fn login(
@@ -248,11 +253,12 @@ async fn login(
     {
         return Err(AppError::bad_request("email o contraseña no válidos"));
     }
-    let limiter_key = format!(
-        "{}|{email}",
-        ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into())
-    );
+    // Los intentos se reservan antes de verificar (atómico) y se liberan si aciertan.
+    let limiter_key = format!("{}|{email}", rate_limit::ip_bucket(ip));
     if let Err(retry) = rate_limit::LOGIN.check(&limiter_key) {
+        return Ok(too_many_requests(retry));
+    }
+    if let Err(retry) = rate_limit::LOGIN_ACCOUNT.check(&email) {
         return Ok(too_many_requests(retry));
     }
 
@@ -276,17 +282,11 @@ async fn login(
         {
             id.clone()
         }
-        _ => {
-            if let Some(lock) = rate_limit::LOGIN.record_failure(&limiter_key) {
-                tracing::warn!(
-                    lock_secs = lock.as_secs(),
-                    "login bloqueado temporalmente por intentos fallidos"
-                );
-            }
-            return Err(AppError::Unauthorized);
-        }
+        // El intento ya quedó contado al reservarlo en `check`.
+        _ => return Err(AppError::Unauthorized),
     };
     rate_limit::LOGIN.record_success(&limiter_key);
+    rate_limit::LOGIN_ACCOUNT.record_success(&email);
 
     if verification == Verification::OkNeedsRehash {
         // Hash de la v0 (bcrypt): se rehace con Argon2id.
@@ -409,6 +409,7 @@ async fn me(
         (status = 401, body = ErrorBody),
         (status = 403, description = "Con API key o sin CSRF", body = ErrorBody),
         (status = 429, body = ErrorBody),
+        (status = 503, description = "Servidor ocupado calculando contraseñas (Retry-After)", body = ErrorBody),
     ),
     security(("session" = []))
 )]
@@ -458,7 +459,7 @@ async fn change_password(
     };
     if verify_blocking(req.current_password.clone(), stored.clone()).await? == Verification::Invalid
     {
-        rate_limit::PASSWORD_CHANGE.record_failure(&limiter_key);
+        // Ya contado al reservar en `check`.
         return Err(AppError::bad_request("contraseña actual incorrecta"));
     }
     rate_limit::PASSWORD_CHANGE.record_success(&limiter_key);
@@ -507,6 +508,7 @@ async fn change_password(
         (status = 403, description = "Registro abierto deshabilitado", body = ErrorBody),
         (status = 409, body = ErrorBody),
         (status = 429, body = ErrorBody),
+        (status = 503, description = "Servidor ocupado calculando contraseñas (Retry-After)", body = ErrorBody),
     )
 )]
 async fn register(
@@ -519,15 +521,11 @@ async fn register(
     if !state.config.open_signup {
         return Err(AppError::Forbidden);
     }
-    let limiter_key = format!(
-        "register|{}",
-        ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into())
-    );
+    let limiter_key = format!("register|{}", rate_limit::ip_bucket(ip));
+    // Cada intento cuenta (`check` lo reserva y nunca se libera): limita la creación masiva.
     if let Err(retry) = rate_limit::REGISTER.check(&limiter_key) {
         return Ok(too_many_requests(retry));
     }
-    // Cada intento cuenta (limita la creación masiva de cuentas).
-    rate_limit::REGISTER.record_failure(&limiter_key);
 
     let name = validate_name(&req.name)?;
     let email = normalize_email(&req.email)?;
@@ -597,13 +595,18 @@ async fn register(
     params(("token" = String, Path, description = "Token de la invitación")),
     responses(
         (status = 200, body = InvitationInfo),
-        (status = 404, description = "No existe, caducó o ya se usó", body = ErrorBody),
+        (status = 404, description = "No existe, caducó, ya se usó o quien invitó ya no es ADMIN", body = ErrorBody),
+        (status = 429, description = "Demasiadas peticiones desde esta IP (Retry-After)", body = ErrorBody),
     )
 )]
 async fn get_invitation(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(token): Path<String>,
-) -> AppResult<Json<InvitationInfo>> {
+) -> AppResult<Response> {
+    if let Err(retry) = invitation_rate_limit(ip) {
+        return Ok(too_many_requests(retry));
+    }
     if !invitation::is_well_formed(&token) {
         return Err(AppError::NotFound);
     }
@@ -614,13 +617,31 @@ async fn get_invitation(
          FROM invitations i
          JOIN organizations o ON o.id = i.org_id
          LEFT JOIN clients c ON c.id = i.client_id
-         WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()"
+         JOIN users inv ON inv.id = i.invited_by AND inv.org_id = i.org_id
+         WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+           AND inv.role = 'ADMIN' AND inv.disabled_at IS NULL"
     ))
     .bind(invitation::hash_token(&token))
     .fetch_optional(&state.pool)
     .await?;
-    info.map(Json).ok_or(AppError::NotFound)
+    info.map(|i| Json(i).into_response())
+        .ok_or(AppError::NotFound)
 }
+
+/// Límite por IP de las rutas públicas de invitaciones (cada petición cuenta). Sin
+/// información de conexión (solo en tests) no se aplica.
+fn invitation_rate_limit(ip: Option<std::net::IpAddr>) -> Result<(), Duration> {
+    match ip {
+        Some(_) => rate_limit::INVITATION.check(&format!("inv|{}", rate_limit::ip_bucket(ip))),
+        None => Ok(()),
+    }
+}
+
+/// Condición SQL de una invitación utilizable (alias `i` = invitations, `inv` = quien
+/// invitó): pendiente, no caducada y con quien invitó todavía ADMIN activo de la organización.
+const USABLE_INVITATION_SQL: &str =
+    "i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+       AND inv.org_id = i.org_id AND inv.role = 'ADMIN' AND inv.disabled_at IS NULL";
 
 type AcceptedRow = (
     String,
@@ -638,8 +659,10 @@ type AcceptedRow = (
     responses(
         (status = 201, description = "Cuenta creada y sesión iniciada", body = MeResponse),
         (status = 400, body = ErrorBody),
-        (status = 404, description = "No existe, caducó o ya se usó", body = ErrorBody),
+        (status = 404, description = "No existe, caducó, ya se usó o quien invitó ya no es ADMIN", body = ErrorBody),
         (status = 409, description = "Ya existe una cuenta con ese email", body = ErrorBody),
+        (status = 429, description = "Demasiadas peticiones desde esta IP (Retry-After)", body = ErrorBody),
+        (status = 503, description = "Servidor ocupado calculando contraseñas (Retry-After)", body = ErrorBody),
     )
 )]
 async fn accept_invitation(
@@ -650,26 +673,47 @@ async fn accept_invitation(
     jar: CookieJar,
     Json(req): Json<AcceptInvitationRequest>,
 ) -> AppResult<Response> {
+    if let Err(retry) = invitation_rate_limit(ip) {
+        return Ok(too_many_requests(retry));
+    }
     if !invitation::is_well_formed(&token) {
         return Err(AppError::NotFound);
     }
     let name = validate_name(&req.name)?;
     validate_new_password(&req.password)?;
+    let token_hash = invitation::hash_token(&token);
+    // Validar el token ANTES de calcular el hash: un token inventado no cuesta Argon2.
+    let usable: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM invitations i JOIN users inv ON inv.id = i.invited_by
+         WHERE {USABLE_INVITATION_SQL}"
+    )))
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    if usable.is_none() {
+        return Err(AppError::NotFound);
+    }
     let hash = hash_password_blocking(req.password.clone()).await?;
 
     let mut tx = state.pool.begin().await?;
-    // Marca la invitación como usada de forma atómica (un solo uso incluso en paralelo).
-    let row: Option<AcceptedRow> = sqlx::query_as(
-        "UPDATE invitations SET accepted_at = now()
-         WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > now()
-         RETURNING id, org_id, email::text, role, client_id, invited_by",
-    )
-    .bind(invitation::hash_token(&token))
+    // Bloquea la invitación (un solo uso incluso en paralelo) y comparte el bloqueo de quien
+    // invitó: si en paralelo le quitan el rol ADMIN, uno de los dos espera al otro.
+    let row: Option<AcceptedRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT i.id, i.org_id, i.email::text, i.role, i.client_id, i.invited_by
+         FROM invitations i JOIN users inv ON inv.id = i.invited_by
+         WHERE {USABLE_INVITATION_SQL}
+         FOR UPDATE OF i FOR SHARE OF inv"
+    )))
+    .bind(&token_hash)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((inv_id, org_id, email, role, client_id, invited_by)) = row else {
         return Err(AppError::NotFound);
     };
+    sqlx::query("UPDATE invitations SET accepted_at = now() WHERE id = $1")
+        .bind(&inv_id)
+        .execute(&mut *tx)
+        .await?;
     let role = Role::parse(&role)
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("rol desconocido en invitación")))?;
     let user_id: String = sqlx::query_scalar(

@@ -5,6 +5,10 @@
 //!   desactivación (solo ADMIN). Nunca se deja la organización sin un ADMIN activo.
 //! - `DELETE /users/{id}`: solo ADMIN, nunca a sí mismo ni al último ADMIN activo.
 //! - Invitaciones (solo ADMIN): crear (devuelve la URL con el token una sola vez), listar, revocar.
+//!   Una invitación solo vale mientras quien la creó siga siendo ADMIN activo: al quitarle
+//!   el rol ADMIN, desactivarlo o eliminarlo se borran sus invitaciones pendientes (misma
+//!   transacción, con trazabilidad), y al aceptar se vuelve a comprobar.
+//! - Al desactivar un usuario o pasarlo a `CLIENT` se borran sus suscripciones push.
 //!
 //! La pertenencia a áreas la gestiona el módulo de áreas.
 
@@ -85,12 +89,54 @@ pub(crate) fn validate_new_password(pw: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Calcula el hash Argon2id fuera del hilo async.
+/// Calcula el hash Argon2id fuera del hilo async, limitado por el semáforo global de
+/// contraseñas (503 con `Retry-After` si está saturado).
 pub(crate) async fn hash_password_blocking(pw: String) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || kimeku_core::password::hash_password(&pw))
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-        .map_err(|e| AppError::Internal(e.into()))
+    Ok(kimeku_core::password::hash_password_async(pw).await?)
+}
+
+/// Borra las invitaciones pendientes creadas por `inviter_id` (dentro de la transacción
+/// del cambio que le quita la capacidad de invitar) y lo registra en la trazabilidad.
+pub(crate) async fn drop_pending_invitations_by(
+    conn: &mut PgConnection,
+    actor: &Principal,
+    inviter_id: &str,
+    reason: &str,
+) -> AppResult<usize> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "DELETE FROM invitations
+         WHERE org_id = $1 AND invited_by = $2 AND accepted_at IS NULL
+         RETURNING id, email::text, role",
+    )
+    .bind(&actor.org_id)
+    .bind(inviter_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, email, role) in &rows {
+        activity::record(
+            conn,
+            actor,
+            Entry {
+                entity_type: "invitation",
+                entity_id: id,
+                action: "revoked",
+                before: Some(json!({ "email": email, "role": role, "invitedBy": inviter_id })),
+                after: None,
+                reason: Some(reason),
+            },
+        )
+        .await?;
+    }
+    Ok(rows.len())
+}
+
+/// Borra las suscripciones push de un usuario (desactivado o pasado a `CLIENT`).
+async fn drop_push_subscriptions(conn: &mut PgConnection, user_id: &str) -> AppResult<u64> {
+    let r = sqlx::query("DELETE FROM push_subscriptions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(r.rows_affected())
 }
 
 fn parse_role(s: &str) -> AppResult<Role> {
@@ -436,6 +482,21 @@ async fn update_user(
     if new_disabled && !cur_disabled {
         session::revoke_others(&mut tx, &id, None).await?;
     }
+    // Quien deja de ser ADMIN activo ya no puede invitar: sus invitaciones pendientes caen.
+    let was_active_admin = cur_role == Role::Admin && !cur_disabled;
+    let is_active_admin = new_role == Role::Admin && !new_disabled;
+    if was_active_admin && !is_active_admin {
+        let reason = if new_disabled {
+            "inviter_disabled"
+        } else {
+            "inviter_demoted"
+        };
+        drop_pending_invitations_by(&mut tx, &p, &id, reason).await?;
+    }
+    // Las notificaciones push pueden revelar datos internos: fuera al desactivar o pasar a CLIENT.
+    if (new_disabled && !cur_disabled) || (new_role == Role::Client && cur_role != Role::Client) {
+        drop_push_subscriptions(&mut tx, &id).await?;
+    }
     let before = json!({
         "name": cur_name, "role": cur_role.as_str(), "clientId": cur_client, "disabled": cur_disabled,
     });
@@ -511,6 +572,8 @@ async fn delete_user(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
+    // Sin esto, `invited_by` quedaría a NULL (ON DELETE SET NULL) con la invitación viva.
+    drop_pending_invitations_by(&mut tx, &p, &id, "inviter_deleted").await?;
     activity::record(
         &mut tx,
         &p,

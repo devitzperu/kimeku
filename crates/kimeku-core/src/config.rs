@@ -9,6 +9,7 @@
 //! Todos los campos son planos: `KIMEKU_DATABASE_URL` ↔ `database_url`.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use figment::Figment;
@@ -16,6 +17,8 @@ use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{CryptoError, EncryptionKey, Keyring};
+
+pub use sqlx::types::ipnet::IpNet;
 
 pub const CONFIG_FILE: &str = "kimeku.toml";
 pub const SECRETS_FILE: &str = "secrets.env";
@@ -75,6 +78,19 @@ pub struct Config {
     /// Base de la API de GitHub (por defecto `https://api.github.com`).
     pub github_api_url: Option<String>,
 
+    /// Proxies inversos de confianza (CIDR, p. ej. `["127.0.0.1/32", "10.0.0.0/8"]`; en
+    /// variables de entorno, separados por comas). Vacío por defecto.
+    ///
+    /// Solo si la conexión TCP llega desde una de estas redes se lee la IP del cliente de
+    /// `X-Forwarded-For` (o `Forwarded`): se toma la entrada más a la derecha que no sea un
+    /// proxy de confianza. En otro caso esas cabeceras se ignoran (un cliente podría
+    /// falsificarlas). Sin configurarlo, detrás de un proxy todas las peticiones
+    /// comparten la IP del proxy y los límites de intentos por IP se aplican a todos a la vez.
+    #[serde(deserialize_with = "de_string_list")]
+    pub trusted_proxies: Vec<String>,
+    /// Sirve la referencia interactiva `/docs` y `/api/openapi.json` (por defecto sí).
+    pub enable_docs: bool,
+
     /// Desactiva el planificador interno (alarmas, limpieza, cola de flows).
     pub disable_scheduler: bool,
     /// `pretty` | `json`
@@ -112,6 +128,8 @@ impl Default for Config {
             gitlab_base_url: None,
             github_base_url: None,
             github_api_url: None,
+            trusted_proxies: Vec::new(),
+            enable_docs: true,
             disable_scheduler: false,
             log_format: "pretty".into(),
         }
@@ -219,7 +237,23 @@ impl Config {
                 "session_ttl_hours debe ser > 0".into(),
             ));
         }
+        for p in &self.trusted_proxies {
+            parse_cidr(p).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "trusted_proxies: '{p}' no es una IP ni una red CIDR válida"
+                ))
+            })?;
+        }
         Ok(())
+    }
+
+    /// Redes de `trusted_proxies` ya interpretadas (las inválidas se descartan; `validate`
+    /// las rechaza al cargar).
+    pub fn trusted_proxy_nets(&self) -> Vec<IpNet> {
+        self.trusted_proxies
+            .iter()
+            .filter_map(|p| parse_cidr(p))
+            .collect()
     }
 
     /// ¿La URL pública es https? (cookies `Secure`)
@@ -316,6 +350,41 @@ impl Config {
     }
 }
 
+/// `10.0.0.0/8`, `fd00::/8` o una IP suelta (equivale a /32 o /128).
+pub fn parse_cidr(raw: &str) -> Option<IpNet> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains('/') {
+        // `trunc`: 10.1.2.3/8 se interpreta como 10.0.0.0/8.
+        raw.parse::<IpNet>().ok().map(|n| n.trunc())
+    } else {
+        raw.parse::<IpAddr>().ok().map(IpNet::from)
+    }
+}
+
+/// Acepta una lista (`["a", "b"]`, TOML) o un texto separado por comas (variables de entorno).
+fn de_string_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(String),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::Many(v) => v,
+        OneOrMany::One(s) => s
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|p| p.trim().trim_matches(['"', '\'']).to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+    })
+}
+
 /// `kid:valor,kid:valor` → lista ordenada. Error si hay kids repetidos.
 pub fn parse_keyring(raw: &str) -> Result<Vec<(String, String)>, ConfigError> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -370,6 +439,36 @@ mod tests {
         assert_eq!(cfg.port, 4000);
         assert!(cfg.is_https());
         assert_eq!(cfg.db_password.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn trusted_proxies_from_toml_and_env_string() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "trusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\"]\nenable_docs = false\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.trusted_proxy_nets().len(), 2);
+        assert!(!cfg.enable_docs);
+
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "trusted_proxies = \"192.168.0.0/16, ::1\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.trusted_proxies, vec!["192.168.0.0/16", "::1"]);
+        assert!(cfg.enable_docs);
+
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "trusted_proxies = [\"nope\"]\n",
+        )
+        .unwrap();
+        assert!(Config::load(dir.path()).is_err());
+        assert_eq!(parse_cidr("10.1.2.3/8").unwrap().to_string(), "10.0.0.0/8");
     }
 
     #[test]

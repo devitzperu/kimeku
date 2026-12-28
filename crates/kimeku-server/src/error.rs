@@ -27,6 +27,9 @@ pub enum AppError {
     UnsupportedMediaType,
     #[error("demasiadas solicitudes")]
     TooManyRequests,
+    /// Servidor saturado (p. ej. cálculos de contraseñas); responde 503 con `Retry-After`.
+    #[error("servicio temporalmente no disponible, reintenta en unos segundos")]
+    ServiceUnavailable { retry_after_secs: u64 },
     #[error("error interno")]
     Internal(#[from] anyhow::Error),
 }
@@ -58,6 +61,9 @@ impl AppError {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }
             Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
+            Self::ServiceUnavailable { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+            }
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
@@ -69,7 +75,7 @@ impl IntoResponse for AppError {
         if let Self::Internal(e) = &self {
             tracing::error!(error = ?e, "error interno");
         }
-        (
+        let mut resp = (
             status,
             Json(ErrorBody {
                 error: ErrorDetail {
@@ -78,7 +84,28 @@ impl IntoResponse for AppError {
                 },
             }),
         )
-            .into_response()
+            .into_response();
+        if let Self::ServiceUnavailable { retry_after_secs } = self {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(retry_after_secs.max(1)),
+            );
+        }
+        resp
+    }
+}
+
+impl From<kimeku_core::password::PasswordError> for AppError {
+    fn from(e: kimeku_core::password::PasswordError) -> Self {
+        match e {
+            kimeku_core::password::PasswordError::Busy => {
+                tracing::warn!("cálculos de contraseña saturados: 503");
+                Self::ServiceUnavailable {
+                    retry_after_secs: 2,
+                }
+            }
+            other => Self::Internal(other.into()),
+        }
     }
 }
 

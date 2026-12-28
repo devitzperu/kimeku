@@ -194,6 +194,41 @@ async fn set_role(ctx: &Ctx, email: &str, role: &str) -> anyhow::Result<()> {
         },
     )
     .await?;
+    if current == "ADMIN" && role != "ADMIN" {
+        // Quien deja de ser ADMIN ya no puede invitar: sus invitaciones pendientes caen.
+        let dropped: Vec<(String, String, String)> = sqlx::query_as(
+            "DELETE FROM invitations
+             WHERE org_id = $1 AND invited_by = $2 AND accepted_at IS NULL
+             RETURNING id, email::text, role",
+        )
+        .bind(&org_id)
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (inv_id, inv_email, inv_role) in &dropped {
+            activity::record_system(
+                &mut tx,
+                &org_id,
+                Entry {
+                    entity_type: "invitation",
+                    entity_id: inv_id,
+                    action: "revoked",
+                    before: Some(serde_json::json!({
+                        "email": inv_email, "role": inv_role, "invitedBy": id,
+                    })),
+                    after: None,
+                    reason: Some("inviter_demoted"),
+                },
+            )
+            .await?;
+        }
+        if !dropped.is_empty() {
+            ui::info(format!(
+                "{} invitación(es) pendiente(s) de {email} revocada(s)",
+                dropped.len()
+            ));
+        }
+    }
     tx.commit().await?;
     pool.close().await;
     ui::ok(format!("{email}: {current} → {role}"));

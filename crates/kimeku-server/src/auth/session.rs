@@ -10,7 +10,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use kimeku_authz::Principal;
 use sha2::Sha256;
 
-use super::{SESSION_COOKIE, SessionInfo, load_principal};
+use super::{SessionInfo, load_principal, session_cookie_name};
 use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -143,9 +143,10 @@ pub async fn revoke_others(
     Ok(r.rows_affected())
 }
 
-/// Cookie de sesión con atributos seguros.
+/// Cookie de sesión con atributos seguros. Con https: `__Host-kimeku_session`, `Secure`,
+/// `Path=/` y sin `Domain` (requisitos del prefijo `__Host-`).
 pub fn cookie(state: &AppState, token: String) -> Cookie<'static> {
-    let mut c = Cookie::new(SESSION_COOKIE, token);
+    let mut c = Cookie::new(session_cookie_name(&state.config), token);
     c.set_http_only(true);
     c.set_same_site(SameSite::Lax);
     c.set_path("/");
@@ -158,7 +159,7 @@ pub fn cookie(state: &AppState, token: String) -> Cookie<'static> {
 
 /// Cookie que borra la sesión en el navegador.
 pub fn removal_cookie(state: &AppState) -> Cookie<'static> {
-    let mut c = Cookie::new(SESSION_COOKIE, "");
+    let mut c = Cookie::new(session_cookie_name(&state.config), "");
     c.set_http_only(true);
     c.set_same_site(SameSite::Lax);
     c.set_path("/");

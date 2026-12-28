@@ -38,3 +38,29 @@ async fn session_cookie_authenticates_and_csrf_is_enforced() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn test_database_is_dropped_with_ctx() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let name = ctx.db_name.clone();
+    let admin = sqlx::PgPool::connect(&test_support::test_db_admin_url().unwrap())
+        .await
+        .unwrap();
+    let exists = async |admin: &sqlx::PgPool| -> bool {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE datname = $1")
+            .bind(&name)
+            .fetch_one(admin)
+            .await
+            .unwrap()
+            == 1
+    };
+    assert!(exists(&admin).await);
+    drop(ctx);
+    assert!(
+        !exists(&admin).await,
+        "la base de test {name} sigue existiendo"
+    );
+    admin.close().await;
+}

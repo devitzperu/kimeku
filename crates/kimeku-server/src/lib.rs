@@ -26,6 +26,7 @@ pub mod test_support;
 use std::net::SocketAddr;
 
 use axum::Router;
+use axum::extract::{MatchedPath, Request};
 use tower_http::trace::TraceLayer;
 
 pub use error::{AppError, AppResult};
@@ -34,16 +35,29 @@ pub use state::AppState;
 /// Construye la aplicación completa (API + docs + frontend).
 pub fn app(state: AppState) -> Router {
     let (api, openapi) = routes::api_router().split_for_parts();
-    let router = Router::new()
-        .nest("/api", api)
-        .merge(openapi::docs_router(openapi))
+    let mut router = Router::new().nest("/api", api);
+    if state.config.enable_docs {
+        router = router.merge(openapi::docs_router(openapi));
+    }
+    let router = router
         .with_state(state.clone())
         .merge(web::router())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             (state.config.max_upload_mb as usize + 1) * 1024 * 1024,
         ))
-        .layer(TraceLayer::new_for_http());
-    web::with_security_headers(router)
+        .layer(TraceLayer::new_for_http().make_span_with(request_span));
+    web::with_security_headers(router, &state.config)
+}
+
+/// Span de cada petición: método y **plantilla** de la ruta (`/api/auth/invitations/{token}`),
+/// nunca la URI real, para que tokens de invitación, ids o consultas no lleguen al log.
+fn request_span(req: &Request) -> tracing::Span {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("<fallback>");
+    tracing::info_span!("request", method = %req.method(), route = %route)
 }
 
 /// Arranca el servidor y las tareas programadas. Termina con Ctrl+C / SIGTERM.
@@ -78,4 +92,46 @@ async fn shutdown_signal() {
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
     tracing::info!("apagando Kimeku…");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// El span ve la plantilla de la ruta (con rutas anidadas) y nunca el token real.
+    #[tokio::test]
+    async fn request_span_uses_route_template() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s = seen.clone();
+        let app = Router::new()
+            .nest(
+                "/api",
+                Router::new().route("/auth/invitations/{token}", get(|| async { "ok" })),
+            )
+            .fallback(|| async { "spa" })
+            .layer(
+                TraceLayer::new_for_http().make_span_with(move |req: &Request| {
+                    let route = req
+                        .extensions()
+                        .get::<MatchedPath>()
+                        .map(|m| m.as_str().to_owned())
+                        .unwrap_or_else(|| "<fallback>".into());
+                    s.lock().unwrap().push(route);
+                    request_span(req)
+                }),
+            );
+        for uri in ["/api/auth/invitations/SECRETO", "/invite/SECRETO"] {
+            let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+            app.clone().oneshot(req).await.unwrap();
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec!["/api/auth/invitations/{token}", "<fallback>"]);
+        assert!(seen.iter().all(|r| !r.contains("SECRETO")));
+    }
 }

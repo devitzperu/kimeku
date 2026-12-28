@@ -217,7 +217,8 @@ async fn key_without_admin_scope_cannot_manage_keys() {
         403
     );
 
-    // Con scope admin: puede crear, sin CSRF (no hay cookie), y solo dentro de sus scopes
+    // Ni siquiera con scope admin: una API key nunca crea API keys (la nueva sobreviviría
+    // a la revocación de la original).
     let (_, v) = create_key(&ctx, &admin, &["admin"]).await;
     let admin_key = v["key"].as_str().unwrap().to_owned();
     let (s, v) = with_key(
@@ -228,17 +229,19 @@ async fn key_without_admin_scope_cannot_manage_keys() {
         Some(json!({ "name": "hija", "scopes": ["read:processes"] })),
     )
     .await;
-    assert_eq!(s, 201, "{v}");
-    let child = v["key"].as_str().unwrap().to_owned();
-    let (s, _) = with_key(
-        &ctx,
-        "POST",
-        "/api/api-keys",
-        &child,
-        Some(json!({ "name": "nieta", "scopes": ["admin"] })),
-    )
-    .await;
-    assert_eq!(s, 403);
+    assert_eq!(s, 403, "{v}");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM api_keys WHERE name = 'hija'")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // Con scope admin sí puede listar todas.
+    assert_eq!(
+        with_key(&ctx, "GET", "/api/api-keys?all=true", &admin_key, None)
+            .await
+            .0,
+        200
+    );
 }
 
 #[tokio::test]

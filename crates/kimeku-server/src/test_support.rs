@@ -2,7 +2,8 @@
 //!
 //! Variable `KIMEKU_TEST_DATABASE_URL`: URL de un servidor PostgreSQL ≥ 18 con un usuario
 //! que pueda crear bases de datos (p. ej. `postgresql://postgres@127.0.0.1:5433/postgres`).
-//! Cada test crea su propia base aislada y aplica las migraciones.
+//! Cada test crea su propia base aislada y aplica las migraciones; al soltar el
+//! [`TestCtx`] se borra (`DROP DATABASE ... WITH (FORCE)`, errores ignorados).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -87,6 +88,50 @@ pub async fn setup() -> Option<TestCtx> {
     })
 }
 
+impl Drop for TestCtx {
+    /// Borra la base de test. Se hace en un hilo aparte con su propio runtime de tokio:
+    /// `Drop` es síncrono y suele ejecutarse dentro del runtime del test (que no se puede
+    /// bloquear con `block_on`). `WITH (FORCE)` corta las conexiones que el pool del test
+    /// tenga abiertas. Si varios `TestCtx` comparten la base, el primero que se suelta la
+    /// borra (los tests lo hacen al final, así que no importa).
+    fn drop(&mut self) {
+        let Some(admin_url) = test_db_admin_url() else {
+            return;
+        };
+        let db_name = self.db_name.clone();
+        // Solo bases creadas por `setup` (nombre seguro, sin comillas).
+        if !db_name.starts_with("kimeku_test_")
+            || !db_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return;
+        }
+        let handle = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let fut = async {
+                    use sqlx::Connection;
+                    let mut conn = sqlx::PgConnection::connect(&admin_url).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+                    )))
+                    .execute(&mut conn)
+                    .await?;
+                    conn.close().await
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), fut).await;
+            });
+        });
+        let _ = handle.join();
+    }
+}
+
 impl TestCtx {
     /// Crea un usuario con rol dado (para CLIENT pasa `client_id`) y una sesión.
     pub async fn user(&self, role: &str, client_id: Option<&str>) -> TestUser {
@@ -134,7 +179,7 @@ impl TestCtx {
         let mut b = Request::builder().method(method).uri(uri);
         if let Some(u) = user {
             b = b
-                .header(header::COOKIE, &u.cookie)
+                .header(header::COOKIE, self.cookie_for(u))
                 .header(crate::auth::CSRF_HEADER, &u.csrf);
         }
         let body = match json {
@@ -162,6 +207,16 @@ impl TestCtx {
             ))
         };
         (status, value)
+    }
+
+    /// Cabecera `Cookie` del usuario con el nombre de cookie que espera la configuración de
+    /// este contexto (`__Host-kimeku_session` si `public_url` es https).
+    pub fn cookie_for(&self, u: &TestUser) -> String {
+        let name = crate::auth::session_cookie_name(&self.state.config);
+        match u.cookie.split_once('=') {
+            Some((_, token)) => format!("{name}={token}"),
+            None => u.cookie.clone(),
+        }
     }
 
     /// Envía una petición ya construida (multipart, cabeceras propias, etc.).

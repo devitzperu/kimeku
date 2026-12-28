@@ -1,9 +1,10 @@
 //! API keys por usuario.
 //!
 //! - `GET /api-keys`: las propias; un ADMIN con `?all=true` ve todas las de la organización.
-//! - `POST /api-keys`: crea una clave propia. Los scopes deben estar permitidos para el
-//!   rol (`Scope::allowed_for_role`) y, si quien la crea es a su vez una API key, estar
-//!   incluidos en los suyos. La clave en texto se devuelve UNA sola vez.
+//! - `POST /api-keys`: crea una clave propia, **solo con sesión de navegador** (403 con
+//!   API key: una clave robada no puede fabricar otras que sobrevivan a su revocación).
+//!   Los scopes deben estar permitidos para el rol (`Scope::allowed_for_role`). La clave
+//!   en texto se devuelve UNA sola vez.
 //! - `DELETE /api-keys/{id}`: revoca (dueño o ADMIN).
 //!
 //! Formato y verificación en [`crate::auth::api_key`] (SHA-256; claves bcrypt de la v0 compatibles).
@@ -170,15 +171,19 @@ fn validate_scopes(p: &Principal, requested: &[String]) -> AppResult<Vec<Scope>>
         (status = 201, description = "Creada; `key` se muestra una sola vez", body = CreatedKey),
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody),
-        (status = 403, body = ErrorBody),
+        (status = 403, description = "Sin permiso, o autenticado con una API key", body = ErrorBody),
     ),
-    security(("session" = []), ("api_key" = []))
+    security(("session" = []))
 )]
 async fn create_key(
     State(state): State<AppState>,
     Auth(p): Auth,
     Json(req): Json<CreateKeyRequest>,
 ) -> AppResult<(StatusCode, Json<CreatedKey>)> {
+    // Una API key no crea API keys: la nueva sobreviviría a la revocación de la original.
+    if p.api_key_id.is_some() {
+        return Err(AppError::Forbidden);
+    }
     can(
         &p,
         Action::Create,

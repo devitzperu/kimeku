@@ -45,12 +45,24 @@ fn serve(path: &str) -> Option<Response> {
         .ok()
 }
 
-/// Aplica cabeceras de seguridad a todas las respuestas.
-pub fn with_security_headers<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
+/// Aplica cabeceras de seguridad a todas las respuestas. Con `public_url` https añade
+/// `Strict-Transport-Security` (1 año, subdominios incluidos).
+pub fn with_security_headers<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+    config: &kimeku_core::Config,
+) -> Router<S> {
     let csp = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; \
                connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
     let h = |name: header::HeaderName, value: &'static str| {
         SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(value))
+    };
+    let router = if config.is_https() {
+        router.layer(h(
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ))
+    } else {
+        router
     };
     router
         .layer(h(header::CONTENT_SECURITY_POLICY, csp))

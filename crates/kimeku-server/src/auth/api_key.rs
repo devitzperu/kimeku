@@ -11,6 +11,7 @@ use kimeku_authz::{Principal, Scope};
 use kimeku_core::crypto::{ct_eq, fill_random, sha256_hex};
 
 use super::load_principal;
+use crate::AppError;
 
 pub const NEW_PREFIX: &str = "kmk_";
 const LEGACY_PREFIX: &str = "dia_";
@@ -52,8 +53,9 @@ const MAX_KEY_LEN: usize = 300;
 /// - Solo claves no revocadas y no expiradas, de un usuario activo de la misma
 ///   organización que la clave y con rol interno (los `CLIENT` no usan la API).
 /// - SHA-256 comparado en tiempo constante; las claves de la v0 (bcrypt) se verifican
-///   una vez y se migran a SHA-256 para no pagar bcrypt en cada petición.
-pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Principal>> {
+///   una vez y se migran a SHA-256 para no pagar bcrypt en cada petición. bcrypt pasa
+///   por el semáforo global de contraseñas (503 si está saturado).
+pub async fn verify(pool: &sqlx::PgPool, key: &str) -> Result<Option<Principal>, AppError> {
     if key.len() > MAX_KEY_LEN || !key.is_ascii() {
         return Ok(None);
     }
@@ -96,10 +98,10 @@ pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Princ
         "sha256" => ct_eq(computed.as_bytes(), stored.as_bytes()),
         "bcrypt" => {
             let key = key.to_owned();
-            let ok =
-                tokio::task::spawn_blocking(move || bcrypt::verify(key, &stored).unwrap_or(false))
-                    .await
-                    .unwrap_or(false);
+            let ok = kimeku_core::password::run_limited(move || {
+                bcrypt::verify(key, &stored).unwrap_or(false)
+            })
+            .await?;
             if ok {
                 // Migración transparente a SHA-256 (mismo texto de la clave).
                 sqlx::query(

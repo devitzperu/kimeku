@@ -125,10 +125,25 @@ pub fn new_db_password() -> Zeroizing<String> {
 }
 
 /// URL sin contraseña, para mostrar.
+///
+/// Quita la contraseña de la autoridad (`user:pass@`) y los parámetros de consulta que
+/// la llevan (`?password=...`, aceptado por libpq/sqlx), conservando los demás.
 pub fn redact_url(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(mut u) => {
             let _ = u.set_password(None);
+            if u.query().is_some() {
+                let kept: Vec<(String, String)> = u
+                    .query_pairs()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("password"))
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if kept.is_empty() {
+                    u.set_query(None);
+                } else {
+                    u.query_pairs_mut().clear().extend_pairs(kept);
+                }
+            }
             u.to_string()
         }
         Err(_) => "(url inválida)".into(),
@@ -394,6 +409,15 @@ mod tests {
         assert_eq!(pg_version_verdict(190000), PgVersionVerdict::Recommended);
         assert_eq!(pg_version_verdict(200001), PgVersionVerdict::Recommended);
         assert_eq!(major_of(180007), 18);
+    }
+
+    #[test]
+    fn redact_url_strips_password_everywhere() {
+        let r = redact_url("postgresql://u:secreta@h:5432/db?sslmode=require&password=otra");
+        assert!(!r.contains("secreta") && !r.contains("otra"), "{r}");
+        assert!(r.contains("sslmode=require"), "{r}");
+        let r = redact_url("postgresql://u@h/db?PASSWORD=x");
+        assert_eq!(r, "postgresql://u@h/db");
     }
 
     #[test]

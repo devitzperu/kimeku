@@ -104,6 +104,11 @@ RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -323,6 +328,15 @@ mod tests {
             "ProtectKernelModules=yes",
             "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
+            "SystemCallFilter=@system-service\n",
+            "SystemCallArchitectures=native\n",
+            "ProtectProc=invisible\n",
+            "ProcSubset=pid\n",
+            "RemoveIPC=yes\n",
+            "RestrictNamespaces=yes\n",
+            "RestrictRealtime=yes\n",
+            "MemoryDenyWriteExecute=yes\n",
+            "UMask=0077\n",
             "CapabilityBoundingSet=\n",
             "AmbientCapabilities=\n",
         ] {
