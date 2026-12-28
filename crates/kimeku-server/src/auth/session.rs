@@ -41,7 +41,8 @@ pub async fn create(
         .session_keys
         .first()
         .expect("llavero de sesiones no vacío");
-    let ttl = state.config.session_ttl_hours;
+    // Acotado: una configuración absurda no debe desbordar el entero de la consulta.
+    let ttl = state.config.session_ttl_hours.clamp(1, 24 * 366);
     sqlx::query(
         "INSERT INTO sessions (user_id, token_hash, csrf_token, user_agent, ip, expires_at)
          VALUES ($1, $2, $3, $4, $5, now() + make_interval(hours => $6::int))",
@@ -51,18 +52,25 @@ pub async fn create(
     .bind(&csrf)
     .bind(user_agent.map(|s| s.chars().take(300).collect::<String>()))
     .bind(ip.map(sqlx::types::ipnet::IpNet::from))
-    .bind(ttl as i32)
+    .bind(i32::try_from(ttl).unwrap_or(24))
     .execute(&state.pool)
     .await?;
     Ok((token, csrf))
 }
 
+/// Longitud máxima de un token de sesión aceptado (los generados miden 43).
+const MAX_TOKEN_LEN: usize = 128;
+
 /// Busca una sesión válida por token (probando todas las claves del llavero).
+///
+/// Solo sesiones no revocadas, no expiradas, de usuarios activos y que no sean cuentas
+/// de servicio. `last_seen_at` se actualiza como mucho cada 5 minutos (evita una
+/// escritura por petición).
 pub async fn lookup(
     state: &AppState,
     token: &str,
 ) -> sqlx::Result<Option<(Principal, SessionInfo)>> {
-    if token.len() > 128 {
+    if token.is_empty() || token.len() > MAX_TOKEN_LEN {
         return Ok(None);
     }
     let hashes: Vec<Vec<u8>> = state
@@ -71,9 +79,17 @@ pub async fn lookup(
         .map(|(_, k)| hash_token(k, token))
         .collect();
     let row: Option<(String, String, String)> = sqlx::query_as(
-        "UPDATE sessions SET last_seen_at = now()
-         WHERE token_hash = ANY($1) AND revoked_at IS NULL AND expires_at > now()
-         RETURNING id, user_id, csrf_token",
+        "WITH s AS (
+           SELECT s.id, s.user_id, s.csrf_token, s.last_seen_at
+           FROM sessions s JOIN users u ON u.id = s.user_id
+           WHERE s.token_hash = ANY($1) AND s.revoked_at IS NULL AND s.expires_at > now()
+             AND u.disabled_at IS NULL AND NOT u.is_service
+           LIMIT 1
+         ), touch AS (
+           UPDATE sessions SET last_seen_at = now()
+           WHERE id IN (SELECT id FROM s WHERE last_seen_at < now() - interval '5 minutes')
+         )
+         SELECT id, user_id, csrf_token FROM s",
     )
     .bind(&hashes)
     .fetch_optional(&state.pool)
@@ -109,6 +125,24 @@ pub async fn revoke_all_for_user(state: &AppState, user_id: &str) -> sqlx::Resul
     Ok(())
 }
 
+/// Revoca todas las sesiones del usuario salvo `keep_session_id` (p. ej. tras cambiar la
+/// contraseña). Usar dentro de la transacción del cambio.
+pub async fn revoke_others(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    keep_session_id: Option<&str>,
+) -> sqlx::Result<u64> {
+    let r = sqlx::query(
+        "UPDATE sessions SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL AND ($2::text IS NULL OR id <> $2)",
+    )
+    .bind(user_id)
+    .bind(keep_session_id)
+    .execute(conn)
+    .await?;
+    Ok(r.rows_affected())
+}
+
 /// Cookie de sesión con atributos seguros.
 pub fn cookie(state: &AppState, token: String) -> Cookie<'static> {
     let mut c = Cookie::new(SESSION_COOKIE, token);
@@ -117,7 +151,7 @@ pub fn cookie(state: &AppState, token: String) -> Cookie<'static> {
     c.set_path("/");
     c.set_secure(state.config.is_https());
     c.set_max_age(Some(cookie::time::Duration::hours(
-        state.config.session_ttl_hours,
+        state.config.session_ttl_hours.clamp(1, 24 * 366),
     )));
     c
 }
