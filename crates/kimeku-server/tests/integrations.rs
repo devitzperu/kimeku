@@ -1359,3 +1359,94 @@ async fn gitlab_webhook_token_and_refresh() {
             .all(|t| t == &format!("Bearer {GL_NEW_TOKEN}"))
     );
 }
+
+#[tokio::test]
+async fn webhook_deliveries_are_deduplicated() {
+    let Some(env) = setup().await else { return };
+    let u = env.ctx.user("EDITOR", None).await;
+    env.link_github(&u).await;
+    let pid = env.process(&u).await;
+    let blk = env.block(&pid, "main.rs", "viejo", None).await;
+    let secret = "secreto-del-webhook-dedupe-0123";
+    env.bind_with_secret(&pid, "github", REPO, &u, secret).await;
+    let c1 = "1111111111111111111111111111111111111111";
+    env.put_file("main", "src/main.rs", "versión 1", "blob-1", c1);
+    let body = push_body("main", c1);
+    let sig = github_signature(secret.as_bytes(), body.as_bytes());
+    let delivery = format!("dedupe-{}", uuid::Uuid::now_v7());
+    let headers = |d: &str| {
+        vec![
+            ("x-github-event", "push".to_string()),
+            ("x-hub-signature-256", sig.clone()),
+            ("x-github-delivery", d.to_string()),
+        ]
+    };
+    assert_eq!(
+        env.webhook("github", &headers(&delivery), &body).await,
+        StatusCode::ACCEPTED
+    );
+    let mut code = String::new();
+    for _ in 0..100 {
+        code = env.cached_code(&blk).await;
+        if code == "versión 1" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(code, "versión 1");
+
+    // La misma entrega repetida (reintento o reenvío malicioso) se acepta sin sincronizar.
+    env.put_file("main", "src/main.rs", "versión 2", "blob-2", c1);
+    assert_eq!(
+        env.webhook("github", &headers(&delivery), &body).await,
+        StatusCode::ACCEPTED
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(env.cached_code(&blk).await, "versión 1");
+
+    // Una entrega nueva sí sincroniza.
+    let d2 = format!("dedupe-{}", uuid::Uuid::now_v7());
+    assert_eq!(
+        env.webhook("github", &headers(&d2), &body).await,
+        StatusCode::ACCEPTED
+    );
+    for _ in 0..100 {
+        code = env.cached_code(&blk).await;
+        if code == "versión 2" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(code, "versión 2");
+}
+
+#[tokio::test]
+async fn inbound_webhooks_are_rate_limited_per_ip() {
+    let Some(env) = setup().await else { return };
+    let req = |ip: &str| {
+        let mut r = Request::builder()
+            .method("POST")
+            .uri("/api/integrations/webhooks/gitlab")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let addr: std::net::SocketAddr = format!("{ip}:5555").parse().unwrap();
+        r.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+        r
+    };
+    let ip = "198.51.100.23";
+    for _ in 0..kimeku_server::routes::integrations::INBOUND_IP_RATE_LIMIT_PER_MIN {
+        assert_eq!(
+            env.ctx.raw(req(ip)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        env.ctx.raw(req(ip)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        env.ctx.raw(req("198.51.100.24")).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

@@ -4,6 +4,8 @@
 //! - [`template`]: plantillas `{{ camino }}` (sin expresiones ni evaluación de código).
 //! - [`ssrf`]: peticiones HTTP salientes con protección SSRF.
 //! - [`store`]: acceso a datos compartido (carga + autorización, snapshot de versión, encolar).
+//! - [`secrets`]: cifrado y ocultación de valores de cabeceras de `http_request`.
+//! - [`limiter`]: límites de frecuencia y deduplicación en memoria.
 //! - [`diff`]: diferencias entre versiones.
 //! - [`engine`]: motor que ejecuta nodo a nodo con lease y trazabilidad.
 
@@ -22,6 +24,8 @@ pub(crate) use ts;
 pub mod diff;
 pub mod engine;
 pub mod graph;
+pub mod limiter;
+pub mod secrets;
 pub mod ssrf;
 pub mod store;
 pub mod template;

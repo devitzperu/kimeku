@@ -22,8 +22,17 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+
 use crate::activity::{self, Entry};
-use crate::auth::Auth;
+use crate::auth::{Auth, ClientIp};
+use crate::domain::flows::limiter::{SeenSet, WindowLimiter};
+use crate::domain::flows::store::finish_tx;
 use crate::domain::git::client::{FileWrite, GitClient};
 use crate::domain::git::sync::{self as gsync, Actor, BINDING_COLUMNS, Binding, SyncOutcome};
 use crate::domain::git::{
@@ -597,56 +606,60 @@ async fn put_binding(
     };
 
     let mut tx = state.pool.begin().await?;
-    // Bloquea el proceso para serializar cambios de binding.
-    sqlx::query("SELECT 1 FROM processes WHERE id = $1 AND org_id = $2 FOR UPDATE")
+    let r: AppResult<_> = async {
+        // Bloquea el proceso para serializar cambios de binding.
+        sqlx::query("SELECT 1 FROM processes WHERE id = $1 AND org_id = $2 FOR UPDATE")
+            .bind(&id)
+            .bind(&p.org_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let old = gsync::load_binding(&mut tx, &p.org_id, &id).await?;
+        let repo_changed = old
+            .as_ref()
+            .is_some_and(|o| o.provider != kind.as_str() || o.repo_full_name != canonical);
+        sqlx::query(
+            "INSERT INTO repo_bindings (process_id, provider, base_url, repo_full_name, default_branch, base_path, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (process_id) DO UPDATE SET
+               provider = EXCLUDED.provider, base_url = EXCLUDED.base_url,
+               repo_full_name = EXCLUDED.repo_full_name, default_branch = EXCLUDED.default_branch,
+               base_path = EXCLUDED.base_path, created_by = EXCLUDED.created_by,
+               webhook_id = CASE WHEN $8 THEN NULL ELSE repo_bindings.webhook_id END,
+               webhook_secret_enc = CASE WHEN $8 THEN NULL ELSE repo_bindings.webhook_secret_enc END,
+               webhook_active = CASE WHEN $8 THEN false ELSE repo_bindings.webhook_active END",
+        )
         .bind(&id)
-        .bind(&p.org_id)
-        .fetch_one(&mut *tx)
+        .bind(kind.as_str())
+        .bind(&base_url)
+        .bind(&canonical)
+        .bind(&branch)
+        .bind(&base_path)
+        .bind(&p.user_id)
+        .bind(repo_changed)
+        .execute(&mut *tx)
         .await?;
-    let old = gsync::load_binding(&mut tx, &p.org_id, &id).await?;
-    let repo_changed = old
-        .as_ref()
-        .is_some_and(|o| o.provider != kind.as_str() || o.repo_full_name != canonical);
-    sqlx::query(
-        "INSERT INTO repo_bindings (process_id, provider, base_url, repo_full_name, default_branch, base_path, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (process_id) DO UPDATE SET
-           provider = EXCLUDED.provider, base_url = EXCLUDED.base_url,
-           repo_full_name = EXCLUDED.repo_full_name, default_branch = EXCLUDED.default_branch,
-           base_path = EXCLUDED.base_path, created_by = EXCLUDED.created_by,
-           webhook_id = CASE WHEN $8 THEN NULL ELSE repo_bindings.webhook_id END,
-           webhook_secret_enc = CASE WHEN $8 THEN NULL ELSE repo_bindings.webhook_secret_enc END,
-           webhook_active = CASE WHEN $8 THEN false ELSE repo_bindings.webhook_active END",
-    )
-    .bind(&id)
-    .bind(kind.as_str())
-    .bind(&base_url)
-    .bind(&canonical)
-    .bind(&branch)
-    .bind(&base_path)
-    .bind(&p.user_id)
-    .bind(repo_changed)
-    .execute(&mut *tx)
-    .await?;
-    let new = gsync::load_binding(&mut tx, &p.org_id, &id)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("binding recién creado no encontrado"))
-        })?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "process",
-            entity_id: &id,
-            action: "repo_bound",
-            before: old.as_ref().map(binding_public_json),
-            after: Some(binding_public_json(&new)),
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
+        let new = gsync::load_binding(&mut tx, &p.org_id, &id)
+            .await?
+            .ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!("binding recién creado no encontrado"))
+            })?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "process",
+                entity_id: &id,
+                action: "repo_bound",
+                before: old.as_ref().map(binding_public_json),
+                after: Some(binding_public_json(&new)),
+                reason: None,
+            },
+        )
+        .await?;
+        Ok((old, new, repo_changed))
+    }
+    .await;
+    let (old, new, repo_changed) = finish_tx(tx, r).await?;
 
     // El webhook del repositorio anterior ya no sirve: eliminarlo (mejor esfuerzo).
     if repo_changed && let Some(o) = old {
@@ -933,8 +946,13 @@ async fn commit_block(
     request_body(content = String, content_type = "application/json"),
     responses((status = 202, description = "Aceptado: sincronización en curso"), (status = 204, description = "Evento ignorado"),
               (status = 401, description = "Firma inválida"), (status = 413)))]
-async fn webhook_github(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
-    inbound(state, ProviderKind::Github, headers, body).await
+async fn webhook_github(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    inbound(state, ip, ProviderKind::Github, headers, body).await
 }
 
 /// Push de GitLab (`X-Gitlab-Token`).
@@ -942,18 +960,80 @@ async fn webhook_github(State(state): State<AppState>, headers: HeaderMap, body:
     request_body(content = String, content_type = "application/json"),
     responses((status = 202, description = "Aceptado: sincronización en curso"), (status = 204, description = "Evento ignorado"),
               (status = 401, description = "Token inválido"), (status = 413)))]
-async fn webhook_gitlab(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
-    inbound(state, ProviderKind::Gitlab, headers, body).await
+async fn webhook_gitlab(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    inbound(state, ip, ProviderKind::Gitlab, headers, body).await
 }
 
 fn header<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+/// Peticiones por minuto e IP a los webhooks entrantes (por instancia).
+pub const INBOUND_IP_RATE_LIMIT_PER_MIN: u32 = 120;
+/// Bindings candidatos que se verifican por petición (un mismo repositorio rara vez está
+/// vinculado a más procesos).
+const MAX_CANDIDATES: i64 = 10;
+/// Sincronizaciones por push en curso a la vez (por instancia).
+pub const MAX_CONCURRENT_PUSH_SYNCS: usize = 4;
+/// Sincronizaciones en espera de turno; por encima se responde 503.
+const MAX_QUEUED_PUSH_SYNCS: usize = 64;
+/// Tiempo durante el que se recuerda un id de entrega para descartar repeticiones.
+const DELIVERY_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn inbound_ip_limiter() -> &'static WindowLimiter {
+    static L: OnceLock<WindowLimiter> = OnceLock::new();
+    L.get_or_init(|| {
+        WindowLimiter::new(
+            INBOUND_IP_RATE_LIMIT_PER_MIN,
+            Duration::from_secs(60),
+            10_000,
+        )
+    })
+}
+
+fn deliveries() -> &'static SeenSet {
+    static S: OnceLock<SeenSet> = OnceLock::new();
+    S.get_or_init(|| SeenSet::new(DELIVERY_TTL, 20_000))
+}
+
+fn push_sync_slots() -> &'static Arc<Semaphore> {
+    static S: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    S.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_SYNCS)))
+}
+
+static QUEUED_PUSH_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Limpia los límites de los webhooks entrantes (tests).
+#[cfg(feature = "test-support")]
+pub fn reset_inbound_limits() {
+    inbound_ip_limiter().clear();
+    deliveries().clear();
+}
+
 /// Procesa un webhook. Nunca revela si el repositorio está vinculado: sin binding o con firma
 /// inválida responde igual (401 sin detalles).
-async fn inbound(state: AppState, kind: ProviderKind, headers: HeaderMap, body: Body) -> Response {
+///
+/// Defensas: límite por IP antes de leer el cuerpo, como mucho [`MAX_CANDIDATES`] bindings
+/// verificados, entregas repetidas (`X-GitHub-Delivery` / `X-Gitlab-Event-UUID`, ya
+/// verificadas) descartadas con 202, y sincronizaciones acotadas por un semáforo.
+async fn inbound(
+    state: AppState,
+    ip: Option<IpAddr>,
+    kind: ProviderKind,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let unauthorized = || AppError::Unauthorized.into_response();
+    if let Some(ip) = ip
+        && !inbound_ip_limiter().hit(&ip.to_string())
+    {
+        return AppError::TooManyRequests.into_response();
+    }
     let Ok(bytes) = axum::body::to_bytes(body, webhook::MAX_BODY).await else {
         return AppError::PayloadTooLarge.into_response();
     };
@@ -964,10 +1044,11 @@ async fn inbound(state: AppState, kind: ProviderKind, headers: HeaderMap, body: 
         "SELECT {BINDING_COLUMNS} FROM repo_bindings b JOIN processes p ON p.id = b.process_id
           WHERE b.provider = $1 AND lower(b.repo_full_name) = lower($2)
             AND b.webhook_secret_enc IS NOT NULL AND b.webhook_active
-          LIMIT 100"
+          ORDER BY b.id LIMIT $3"
     )))
     .bind(kind.as_str())
     .bind(&repo)
+    .bind(MAX_CANDIDATES)
     .fetch_all(&state.pool)
     .await
     {
@@ -1002,6 +1083,19 @@ async fn inbound(state: AppState, kind: ProviderKind, headers: HeaderMap, body: 
     if verified.is_empty() {
         return unauthorized();
     }
+    // Deduplicación de entregas (solo tras verificar la firma, para que nadie pueda
+    // "gastar" un id ajeno). El id se asocia al proveedor y al repositorio.
+    let delivery = match kind {
+        ProviderKind::Github => header(&headers, "x-github-delivery"),
+        ProviderKind::Gitlab => header(&headers, "x-gitlab-event-uuid"),
+    }
+    .filter(|d| !d.is_empty() && d.len() <= 100)
+    .map(|d| format!("{}:{}:{d}", kind.as_str(), repo.to_ascii_lowercase()));
+    if let Some(d) = &delivery
+        && !deliveries().first_time(d)
+    {
+        return StatusCode::ACCEPTED.into_response();
+    }
 
     let event = match kind {
         ProviderKind::Github => header(&headers, "x-github-event"),
@@ -1023,10 +1117,26 @@ async fn inbound(state: AppState, kind: ProviderKind, headers: HeaderMap, body: 
     let commit = push
         .after
         .filter(|a| a.len() <= 64 && a.chars().all(|c| c.is_ascii_hexdigit()));
+    // Cola acotada: si hay demasiadas sincronizaciones esperando, 503 (el proveedor puede
+    // reenviar la entrega) y se olvida el id para aceptar ese reenvío.
+    let n = targets.len();
+    if QUEUED_PUSH_SYNCS.fetch_add(n, Ordering::SeqCst) + n > MAX_QUEUED_PUSH_SYNCS {
+        QUEUED_PUSH_SYNCS.fetch_sub(n, Ordering::SeqCst);
+        if let Some(d) = &delivery {
+            deliveries().forget(d);
+        }
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     for b in targets {
         let state = state.clone();
         let commit = commit.clone();
+        let slots = push_sync_slots().clone();
         tokio::spawn(async move {
+            let permit = slots.acquire_owned().await;
+            QUEUED_PUSH_SYNCS.fetch_sub(1, Ordering::SeqCst);
+            let Ok(_permit) = permit else {
+                return;
+            };
             if let Err(e) = sync_from_push(&state, &b, commit.as_deref()).await {
                 tracing::warn!(binding_id = %b.id, process_id = %b.process_id, error = %e, "sync por webhook fallida");
             }

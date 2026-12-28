@@ -18,14 +18,25 @@
 //!   entrada está activa (origen `COMPLETED` y, si el origen es `condition`, su rama coincide);
 //!   si ninguna lo está, queda `SKIPPED` (eliminación de caminos muertos).
 //! - **Cancelación**: la API marca `CANCELLED`; el worker lo detecta entre nodos (fencing).
+//! - **Reparto justo**: tras cada `http_request` (o al agotar [`CLAIM_BUDGET`] de reloj) el
+//!   worker suelta la ejecución con `run_after = now()` ([`RunOutcome::Yielded`]) para que
+//!   otras ejecuciones listas avancen entre medias; y al reclamar se omiten las
+//!   organizaciones que ya tienen [`MAX_RUNNING_PER_ORG`] ejecuciones con lease vigente
+//!   (límite aproximado: dos reclamaciones simultáneas pueden superarlo por poco).
+//! - **Secretos**: los valores de cabeceras se descifran solo al enviar la petición
+//!   (ver `secrets`); en la salida del nodo solo quedan cabeceras de respuesta seguras.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use kimeku_core::crypto::Keyring;
 
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use super::graph::{self, ConditionData, ConditionOp, Graph, HttpRequestData, Node, NodeKind};
+use super::secrets;
 use super::ssrf::{self, HttpPolicy, OutboundRequest};
 use super::template;
 use crate::activity;
@@ -37,6 +48,10 @@ const MAX_STEPS_PER_CLAIM: usize = 2_000;
 /// Máximo de reclamaciones de una ejecución (pausas, reintentos, caídas). Evita bucles
 /// infinitos con una ejecución que falla siempre por un error interno.
 pub const MAX_CLAIMS: i32 = 2_000;
+/// Tiempo de reloj máximo de una reclamación antes de ceder el turno.
+pub const CLAIM_BUDGET: Duration = Duration::from_secs(30);
+/// Ejecuciones con lease vigente por organización (entre todas las instancias).
+pub const MAX_RUNNING_PER_ORG: i64 = 2;
 
 /// Opciones del motor.
 #[derive(Debug, Clone)]
@@ -90,6 +105,9 @@ pub enum RunOutcome {
     Paused,
     /// Cancelada o el lease ya no es de este worker.
     Abandoned,
+    /// Cedió el turno (tras una petición HTTP o al agotar el presupuesto de tiempo); vuelve
+    /// a la cola lista para continuar.
+    Yielded,
 }
 
 /// Reclama la siguiente ejecución lista. Registra `execution_started` la primera vez.
@@ -99,54 +117,60 @@ pub async fn claim(
     lease_secs: i64,
 ) -> anyhow::Result<Option<Claimed>> {
     let mut tx = pool.begin().await?;
-    let row: Option<(String, String, String, i32, i32, bool)> = sqlx::query_as(
-        "WITH c AS (
-           SELECT id, started_at FROM flow_executions
-           WHERE status IN ('PENDING','RUNNING') AND run_after <= now()
-             AND (locked_until IS NULL OR locked_until < now())
-           ORDER BY run_after, id
-           LIMIT 1
-           FOR UPDATE SKIP LOCKED
-         )
-         UPDATE flow_executions e
-            SET status = 'RUNNING', locked_by = $1,
-                locked_until = now() + make_interval(secs => $2::float8),
-                attempts = e.attempts + 1,
-                started_at = coalesce(e.started_at, now())
-           FROM c WHERE e.id = c.id
-         RETURNING e.id, e.org_id, e.flow_id, e.flow_version, e.attempts, (c.started_at IS NULL)",
-    )
-    .bind(worker_id)
-    .bind(lease_secs as f64)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((id, org_id, flow_id, flow_version, attempts, first)) = row else {
-        tx.rollback().await?;
-        return Ok(None);
-    };
-    if first {
-        activity::record_system(
-            &mut tx,
-            &org_id,
-            activity::Entry {
-                entity_type: "flow_execution",
-                entity_id: &id,
-                action: "execution_started",
-                before: None,
-                after: Some(json!({"flowId": flow_id, "flowVersion": flow_version})),
-                reason: None,
-            },
+    let r: anyhow::Result<_> = async {
+        let row: Option<(String, String, String, i32, i32, bool)> = sqlx::query_as(
+            "WITH c AS (
+               SELECT id, started_at FROM flow_executions
+               WHERE status IN ('PENDING','RUNNING') AND run_after <= now()
+                 AND (locked_until IS NULL OR locked_until < now())
+                 AND (SELECT count(*) FROM flow_executions o
+                       WHERE o.org_id = flow_executions.org_id AND o.status = 'RUNNING'
+                         AND o.locked_until >= now()) < $3
+               ORDER BY run_after, id
+               LIMIT 1
+               FOR UPDATE SKIP LOCKED
+             )
+             UPDATE flow_executions e
+                SET status = 'RUNNING', locked_by = $1,
+                    locked_until = now() + make_interval(secs => $2::float8),
+                    attempts = e.attempts + 1,
+                    started_at = coalesce(e.started_at, now())
+               FROM c WHERE e.id = c.id
+             RETURNING e.id, e.org_id, e.flow_id, e.flow_version, e.attempts, (c.started_at IS NULL)",
         )
+        .bind(worker_id)
+        .bind(lease_secs as f64)
+        .bind(MAX_RUNNING_PER_ORG)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some((id, org_id, flow_id, flow_version, attempts, first)) = row else {
+            return Ok(None);
+        };
+        if first {
+            activity::record_system(
+                &mut tx,
+                &org_id,
+                activity::Entry {
+                    entity_type: "flow_execution",
+                    entity_id: &id,
+                    action: "execution_started",
+                    before: None,
+                    after: Some(json!({"flowId": flow_id, "flowVersion": flow_version})),
+                    reason: None,
+                },
+            )
+            .await?;
+        }
+        Ok(Some(Claimed {
+            id,
+            org_id,
+            flow_id,
+            flow_version,
+            attempts,
+        }))
     }
-    tx.commit().await?;
-    Ok(Some(Claimed {
-        id,
-        org_id,
-        flow_id,
-        flow_version,
-        attempts,
-    }))
+    .await;
+    super::store::finish_tx(tx, r).await
 }
 
 /// Última fila de un nodo.
@@ -162,28 +186,37 @@ struct NodeRow {
 
 struct Runner<'a> {
     pool: &'a PgPool,
+    keyring: &'a Keyring,
     opts: &'a EngineOptions,
     worker_id: &'a str,
     exec: &'a Claimed,
+    /// Última fila de cada nodo (se carga una vez por reclamación y se mantiene en memoria).
+    rows: Mutex<HashMap<String, NodeRow>>,
 }
 
 enum Step {
     Continue,
+    /// El nodo terminó y conviene ceder el turno (p. ej. tras una petición HTTP).
+    Yield,
     Stop(RunOutcome),
 }
 
 /// Ejecuta (o continúa) una ejecución reclamada hasta que termina, se pausa o se pierde el lease.
 pub async fn run(
     pool: &PgPool,
+    keyring: &Keyring,
     opts: &EngineOptions,
     worker_id: &str,
     exec: &Claimed,
 ) -> anyhow::Result<RunOutcome> {
-    let r = Runner {
+    let started = Instant::now();
+    let mut r = Runner {
         pool,
+        keyring,
         opts,
         worker_id,
         exec,
+        rows: Mutex::new(HashMap::new()),
     };
     if exec.attempts > MAX_CLAIMS {
         return r
@@ -236,9 +269,11 @@ pub async fn run(
         }
     }
 
+    r.rows = Mutex::new(r.latest_rows().await?);
     for _ in 0..MAX_STEPS_PER_CLAIM {
         match r.step(&graph, &mut ctx).await? {
-            Step::Continue => continue,
+            Step::Continue if started.elapsed() < CLAIM_BUDGET => continue,
+            Step::Continue | Step::Yield => return r.yield_turn().await,
             Step::Stop(o) => return Ok(o),
         }
     }
@@ -279,8 +314,25 @@ impl Runner<'_> {
         Ok(rows.into_iter().map(|r| (r.node_id.clone(), r)).collect())
     }
 
+    /// Suelta el lease y deja la ejecución lista (`run_after = now()`) al final de la cola.
+    async fn yield_turn(&self) -> anyhow::Result<RunOutcome> {
+        let Some(mut tx) = self.fenced().await? else {
+            return Ok(RunOutcome::Abandoned);
+        };
+        self.reschedule(&mut tx, 0).await?;
+        tx.commit().await?;
+        Ok(RunOutcome::Yielded)
+    }
+
+    fn remember(&self, row: NodeRow) {
+        self.rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(row.node_id.clone(), row);
+    }
+
     async fn step(&self, g: &Graph, ctx: &mut Value) -> anyhow::Result<Step> {
-        let rows = self.latest_rows().await?;
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut next: Option<&Node> = None;
         for n in g.topo_order() {
             if !g.is_executable(&n.id) {
@@ -470,7 +522,7 @@ impl Runner<'_> {
             return Ok(Step::Stop(RunOutcome::Abandoned));
         };
         let output = (status == "COMPLETED").then_some(output);
-        match row_id {
+        let id: String = match row_id {
             Some(id) => {
                 sqlx::query(
                     "UPDATE flow_node_executions SET status = $2, output = $3, finished_at = now() WHERE id = $1",
@@ -480,12 +532,13 @@ impl Runner<'_> {
                 .bind(&output)
                 .execute(&mut *tx)
                 .await?;
+                id.to_string()
             }
             None => {
-                sqlx::query(
+                sqlx::query_scalar(
                     "INSERT INTO flow_node_executions
                        (execution_id, node_id, node_type, status, input, output, attempt, started_at, finished_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())",
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now()) RETURNING id",
                 )
                 .bind(&self.exec.id)
                 .bind(&node.id)
@@ -494,10 +547,10 @@ impl Runner<'_> {
                 .bind(&input)
                 .bind(&output)
                 .bind(attempt.unwrap_or(1))
-                .execute(&mut *tx)
-                .await?;
+                .fetch_one(&mut *tx)
+                .await?
             }
-        }
+        };
         self.save_context(&mut tx, ctx).await?;
         if let Some(out) = execution_output {
             sqlx::query("UPDATE flow_executions SET output = $2 WHERE id = $1")
@@ -507,6 +560,14 @@ impl Runner<'_> {
                 .await?;
         }
         tx.commit().await?;
+        self.remember(NodeRow {
+            id,
+            node_id: node.id.clone(),
+            status: status.to_string(),
+            input,
+            output,
+            attempt: attempt.unwrap_or(1),
+        });
         Ok(Step::Continue)
     }
 
@@ -767,7 +828,12 @@ impl Runner<'_> {
         let url = template::render_url(&d.url, ctx);
         let mut headers = Vec::with_capacity(d.headers.len());
         for (k, v) in &d.headers {
-            headers.push((k.clone(), template::render_str(v, ctx)));
+            // Se descifra justo antes de enviar; el valor no se registra en ningún sitio.
+            let raw = match secrets::reveal(self.keyring, v) {
+                Ok(raw) => raw,
+                Err(e) => return self.fail_node(node, None, None, attempt, &e).await,
+            };
+            headers.push((k.clone(), template::render_str(&raw, ctx)));
         }
         let body = match &d.body {
             Some(b) => match template::render_value_limited(b, ctx) {
@@ -829,8 +895,9 @@ impl Runner<'_> {
         .await;
         let result = match result {
             Ok(resp) => {
-                let out =
-                    json!({"status": resp.status, "headers": resp.headers, "body": resp.body});
+                // Solo cabeceras de respuesta seguras (nada de `Set-Cookie` ni similares).
+                let headers = secrets::safe_response_headers(&Value::Object(resp.headers));
+                let out = json!({"status": resp.status, "headers": headers, "body": resp.body});
                 if resp.status >= 400 {
                     Err((format!("respuesta HTTP {}", resp.status), Some(out)))
                 } else {
@@ -843,17 +910,23 @@ impl Runner<'_> {
         // 3) Resultado.
         match result {
             Ok(out) => {
-                self.finish_node(
-                    node,
-                    Some(&row_id),
-                    "COMPLETED",
-                    None,
-                    out,
-                    Some(attempt),
-                    ctx,
-                    None,
-                )
-                .await
+                let step = self
+                    .finish_node(
+                        node,
+                        Some(&row_id),
+                        "COMPLETED",
+                        None,
+                        out,
+                        Some(attempt),
+                        ctx,
+                        None,
+                    )
+                    .await?;
+                // Tras una petición HTTP se cede el turno a otras ejecuciones.
+                Ok(match step {
+                    Step::Continue => Step::Yield,
+                    other => other,
+                })
             }
             Err((error, out)) => {
                 let Some(mut tx) = self.fenced().await? else {

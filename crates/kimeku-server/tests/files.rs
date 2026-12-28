@@ -679,3 +679,50 @@ async fn openapi_documents_file_routes() {
     assert!(v["paths"]["/api/bitacora/{id}/versions/{version}"]["get"].is_object());
     assert!(v["paths"]["/api/historial/steps/{step_id}/comments"]["post"].is_object());
 }
+
+#[tokio::test]
+async fn pending_upload_quota_per_user() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let ed = ctx.user("EDITOR", None).await;
+    let other = ctx.user("EDITOR", None).await;
+    let insert_pending = |n: i64, size: i64, user: String| {
+        let pool = ctx.state.pool.clone();
+        let org = ctx.org_id.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO files (org_id, uploaded_by, storage_key, original_name, mime_type, size_bytes, sha256, status)
+                 SELECT $1, $2, 'quota/' || gen_random_uuid()::text, 'x.png', 'image/png', $3, '\\x00'::bytea, 'pending'
+                 FROM generate_series(1, $4)",
+            )
+            .bind(&org)
+            .bind(&user)
+            .bind(size)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    // 99 pendientes: aún cabe uno más; el 101.º se rechaza.
+    insert_pending(99, 10, ed.id.clone()).await;
+    let (s, v) = upload(&ctx, Some(&ed), "a.png", "image/png", PNG).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, _) = upload(&ctx, Some(&ed), "b.png", "image/png", PNG).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    // Otro usuario no se ve afectado... salvo por bytes: 1 GiB pendiente también bloquea.
+    let (s, _) = upload(&ctx, Some(&other), "c.png", "image/png", PNG).await;
+    assert_eq!(s, StatusCode::CREATED);
+    insert_pending(1, 1024 * 1024 * 1024, other.id.clone()).await;
+    let (s, _) = upload(&ctx, Some(&other), "d.png", "image/png", PNG).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    // Al adjuntarse o borrarse, el cupo se libera.
+    sqlx::query("DELETE FROM files WHERE uploaded_by = $1 AND storage_key LIKE 'quota/%'")
+        .bind(&other.id)
+        .execute(&ctx.state.pool)
+        .await
+        .unwrap();
+    let (s, _) = upload(&ctx, Some(&other), "e.png", "image/png", PNG).await;
+    assert_eq!(s, StatusCode::CREATED);
+}

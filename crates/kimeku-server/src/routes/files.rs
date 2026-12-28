@@ -30,6 +30,31 @@ use crate::domain::files::detect::{self, Detection, FileType, TextSniffer};
 use crate::domain::files::{self as fdom, ownership};
 use crate::{AppError, AppResult, AppState};
 
+/// Archivos pendientes (sin adjuntar) por usuario.
+pub const MAX_PENDING_FILES: i64 = 100;
+/// Bytes pendientes (sin adjuntar) por usuario.
+pub const MAX_PENDING_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// Pendientes del usuario: `(cantidad, bytes)`.
+async fn pending_usage(
+    conn: &mut sqlx::PgConnection,
+    org_id: &str,
+    user_id: &str,
+) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT count(*), coalesce(sum(size_bytes), 0)::bigint FROM files
+          WHERE uploaded_by = $1 AND org_id = $2 AND status = 'pending'",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .fetch_one(conn)
+    .await
+}
+
+fn quota_exceeded(count: i64, bytes: i64, new_bytes: i64) -> bool {
+    count >= MAX_PENDING_FILES || bytes.saturating_add(new_bytes) > MAX_PENDING_BYTES
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(upload))
@@ -95,6 +120,7 @@ fn io_err(e: std::io::Error) -> AppError {
         (status = 403),
         (status = 413, description = "Supera max_upload_mb"),
         (status = 415, description = "Tipo no permitido"),
+        (status = 429, description = "Demasiados archivos pendientes (máx. 100 o 1 GiB por usuario)"),
     ),
     security(("session" = []), ("api_key" = []))
 )]
@@ -111,6 +137,14 @@ async fn upload(
             kind: Kind::File,
         },
     )?;
+    // Cuota de pendientes: comprobación barata antes de leer el cuerpo (se repite al guardar).
+    {
+        let mut conn = state.pool.acquire().await?;
+        let (count, bytes) = pending_usage(&mut conn, &p.org_id, &p.user_id).await?;
+        if quota_exceeded(count, bytes, 1) {
+            return Err(AppError::TooManyRequests);
+        }
+    }
     let max_bytes = state.config.max_upload_mb * 1024 * 1024;
     let data_dir = state.config.data_dir.clone();
     let tmp_dir = fdom::tmp_root(&data_dir);
@@ -191,6 +225,17 @@ async fn upload(
     let size_i64 = size as i64;
     let res = async {
         let mut tx = state.pool.begin().await?;
+        // Serializa las subidas del mismo usuario para que la cuota no se pueda rebasar en
+        // paralelo.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('kimeku:files_pending:' || $1, 0))")
+            .bind(&p.user_id)
+            .execute(&mut *tx)
+            .await?;
+        let (count, bytes) = pending_usage(&mut tx, &p.org_id, &p.user_id).await?;
+        if quota_exceeded(count, bytes, size_i64) {
+            tx.rollback().await?;
+            return Err(AppError::TooManyRequests);
+        }
         let id: String = sqlx::query_scalar(
             "INSERT INTO files (org_id, uploaded_by, storage_key, original_name, mime_type, size_bytes, sha256, status)
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING id",

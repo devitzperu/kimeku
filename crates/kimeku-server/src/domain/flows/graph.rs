@@ -222,8 +222,17 @@ pub struct HttpRequestData {
     /// Plantilla de URL (`http`/`https`). Los valores interpolados se codifican.
     pub url: String,
     /// Cabeceras (los valores son plantillas de texto).
+    ///
+    /// Al guardar, la API cifra cada valor no vacío con el llavero (`{"enc": "enc:v2:..."}`)
+    /// y en las respuestas lo sustituye por [`super::secrets::REDACTED`]. Ver `secrets`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
+    #[schema(value_type = BTreeMap<String, String>)]
+    pub headers: BTreeMap<String, HeaderValue>,
+    /// Solo informativo (respuestas de la API): cabeceras con valor guardado y ocultado.
+    /// Se acepta en la entrada para que el editor pueda reenviar el nodo, y se ignora.
+    #[serde(default, skip_serializing)]
+    #[schema(read_only)]
+    pub secret_headers: Option<Vec<String>>,
     /// Plantilla JSON del cuerpo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
@@ -233,6 +242,48 @@ pub struct HttpRequestData {
     /// Reintentos con espera exponencial (0..=5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u8>,
+}
+
+/// Valor de una cabecera de `http_request`: texto plano (lo que envía el editor; también
+/// definiciones antiguas) o cifrado con el llavero (forma almacenada).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HeaderValue {
+    Plain(String),
+    Encrypted(EncryptedValue),
+}
+
+/// Valor cifrado (`enc:v2:<kid>:...`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptedValue {
+    pub enc: String,
+}
+
+/// Longitud máxima de un valor de cabecera cifrado.
+pub const MAX_ENCRYPTED_HEADER_LEN: usize = 4 * MAX_HEADER_VALUE_LEN;
+
+/// Rechaza plantillas (`{{`) en el esquema, usuario, host o puerto de la URL: solo la ruta,
+/// la consulta y el fragmento pueden llevar valores interpolados (si no, una entrada externa
+/// podría elegir el destino de la petición).
+pub fn check_url_authority(url: &str) -> Result<(), &'static str> {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => (&url[..i], &url[i + 3..]),
+        None => return Err("la url debe empezar por http:// o https://"),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if scheme.contains("{{")
+        || scheme.contains("}}")
+        || authority.contains("{{")
+        || authority.contains("}}")
+    {
+        return Err("la url no puede llevar plantillas en el esquema, el host o el puerto");
+    }
+    if authority.is_empty() {
+        return Err("la url no tiene host");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, ToSchema)]
@@ -597,6 +648,9 @@ fn parse_node(rn: RawNode) -> Result<Node, GraphError> {
                     "nodo {id}: la url debe empezar por http:// o https://"
                 ));
             }
+            if let Err(e) = check_url_authority(&d.url) {
+                return err(format!("nodo {id}: {e}"));
+            }
             if d.headers.len() > MAX_HEADERS {
                 return err(format!("nodo {id}: máximo {MAX_HEADERS} cabeceras"));
             }
@@ -610,7 +664,17 @@ fn parse_node(rn: RawNode) -> Result<Node, GraphError> {
                 if super::ssrf::is_forbidden_header(k) {
                     return err(format!("nodo {id}: la cabecera {k} no se puede fijar"));
                 }
-                if v.len() > MAX_HEADER_VALUE_LEN || v.contains(['\r', '\n', '\0']) {
+                let ok = match v {
+                    HeaderValue::Plain(v) => {
+                        v.len() <= MAX_HEADER_VALUE_LEN && !v.contains(['\r', '\n', '\0'])
+                    }
+                    HeaderValue::Encrypted(e) => {
+                        e.enc.starts_with("enc:v2:")
+                            && e.enc.len() <= MAX_ENCRYPTED_HEADER_LEN
+                            && e.enc.bytes().all(|b| b.is_ascii_graphic())
+                    }
+                };
+                if !ok {
                     return err(format!("nodo {id}: valor de cabecera {k} no válido"));
                 }
             }
@@ -939,6 +1003,28 @@ mod tests {
             many.push(n(&format!("n{i}"), "note", json!({})));
         }
         assert!(parse(&Value::Array(many), &json!([e("1", "s", "e")]), &json!([])).is_err());
+    }
+
+    #[test]
+    fn url_authority_is_not_templatable() {
+        for bad in [
+            "https://{{ input.host }}/x",
+            "https://a.example.com{{x}}",
+            "https://{{u}}:p@a.example.com/",
+            "https://a.example.com:{{ input.port }}/",
+            "http://{{h}}?q=1",
+            "https://",
+        ] {
+            assert!(check_url_authority(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "https://a.example.com/{{ input.p }}",
+            "https://a.example.com?x={{ input.q }}",
+            "https://a.example.com#{{ input.f }}",
+            "https://a.example.com:8443/v1",
+        ] {
+            assert!(check_url_authority(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

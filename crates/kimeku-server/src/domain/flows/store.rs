@@ -4,6 +4,9 @@ use kimeku_authz::{Action, Principal, ProcessInfo, Resource, can};
 use serde_json::Value;
 use sqlx::PgConnection;
 
+use kimeku_core::crypto::Keyring;
+
+use super::secrets;
 use crate::AppError;
 
 /// Canal de LISTEN/NOTIFY para despertar al worker.
@@ -128,17 +131,34 @@ pub async fn authorize_flow(
 
 /// Guarda la versión actual del flow en `flow_versions` si aún no está.
 /// Llamar con la fila del flow bloqueada.
+///
+/// Los valores de cabeceras que sigan en texto plano (definiciones anteriores al cifrado)
+/// se cifran en la instantánea (ver `secrets`).
 pub async fn ensure_version_snapshot(
     conn: &mut PgConnection,
+    keyring: &Keyring,
     flow_id: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), AppError> {
+    let missing: Option<Value> = sqlx::query_scalar(
+        "SELECT f.nodes FROM flow_definitions f
+          WHERE f.id = $1
+            AND NOT EXISTS (SELECT 1 FROM flow_versions v WHERE v.flow_id = f.id AND v.version = f.version)",
+    )
+    .bind(flow_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(nodes) = missing else {
+        return Ok(());
+    };
+    let nodes = secrets::seal_plain_json(keyring, &nodes)?;
     sqlx::query(
         "INSERT INTO flow_versions (flow_id, version, name, nodes, edges, triggers, note, edited_by)
-         SELECT id, version, name, nodes, edges, triggers, version_note, coalesce(updated_by, created_by)
+         SELECT id, version, name, $2, edges, triggers, version_note, coalesce(updated_by, created_by)
          FROM flow_definitions WHERE id = $1
          ON CONFLICT (flow_id, version) DO NOTHING",
     )
     .bind(flow_id)
+    .bind(&nodes)
     .execute(conn)
     .await?;
     Ok(())
@@ -148,12 +168,13 @@ pub async fn ensure_version_snapshot(
 /// `FOR SHARE` o `FOR UPDATE`). Despierta al worker con NOTIFY al confirmar la transacción.
 pub async fn enqueue(
     conn: &mut PgConnection,
+    keyring: &Keyring,
     flow: &FlowRow,
     triggered_by: &str,
     user_id: Option<&str>,
     input: Value,
-) -> Result<String, sqlx::Error> {
-    ensure_version_snapshot(&mut *conn, &flow.id).await?;
+) -> Result<String, AppError> {
+    ensure_version_snapshot(&mut *conn, keyring, &flow.id).await?;
     let id: String = sqlx::query_scalar(
         "INSERT INTO flow_executions (org_id, flow_id, flow_version, status, triggered_by, triggered_by_user, input)
          VALUES ($1, $2, $3, 'PENDING', $4, $5, $6) RETURNING id",
@@ -183,14 +204,15 @@ pub async fn notify(conn: &mut PgConnection, payload: &str) -> Result<(), sqlx::
 /// Cierra la transacción de un handler: `COMMIT` si `r` es `Ok`, `ROLLBACK` **explícito**
 /// si es `Err`.
 ///
-/// Soltar una `sqlx::Transaction` solo encola el `ROLLBACK`, que se envía cuando la
-/// conexión se vuelve a usar; mientras tanto la conexión vuelve al pool con sus bloqueos
-/// (`FOR UPDATE`) tomados. El worker reclama con `SKIP LOCKED`, así que una ejecución
-/// bloqueada por un handler que falló (p. ej. un 409) quedaba invisible hasta entonces.
-pub async fn finish_tx<T>(
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
-    r: Result<T, AppError>,
-) -> Result<T, AppError> {
+/// Es higiene, no la corrección de una fuga: al soltar una `sqlx::Transaction` sin cerrarla,
+/// sqlx encola el `ROLLBACK` y (en 0.9) lo envía al devolver la conexión al pool, que la
+/// verifica antes de reutilizarla, así que los bloqueos (`FOR UPDATE`) se liberan enseguida.
+/// Cerrar explícitamente deja claro en el código dónde termina cada transacción, registra
+/// los errores del `ROLLBACK` y no depende de ese detalle de implementación.
+pub async fn finish_tx<T, E: From<sqlx::Error>>(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    r: Result<T, E>,
+) -> Result<T, E> {
     match r {
         Ok(v) => {
             tx.commit().await?;

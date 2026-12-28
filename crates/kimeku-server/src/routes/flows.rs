@@ -22,6 +22,8 @@ use crate::activity::{self, Entry};
 use crate::auth::Auth;
 use crate::domain::flows::diff::{CollectionDiff, diff_collection};
 use crate::domain::flows::graph::{self, MAX_NAME_LEN};
+use crate::domain::flows::limiter::WindowLimiter;
+use crate::domain::flows::secrets;
 use crate::domain::flows::store::{self, FlowRow, Lock, authorize_flow, finish_tx};
 use crate::domain::flows::ts;
 use crate::{AppError, AppResult, AppState};
@@ -33,6 +35,25 @@ const MAX_COMMENT_LEN: usize = 5_000;
 const MAX_HUMAN_OUTPUT_BYTES: usize = 64 * 1024;
 /// Cabecera con la que se envía el token del webhook.
 pub const WEBHOOK_TOKEN_HEADER: &str = "X-Kimeku-Webhook-Token";
+/// Ejecuciones manuales (`POST /flows/{id}/run`) por usuario y minuto (por instancia).
+pub const RUN_RATE_LIMIT_PER_MIN: u32 = 30;
+
+fn run_limiter() -> &'static WindowLimiter {
+    static L: std::sync::OnceLock<WindowLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        WindowLimiter::new(
+            RUN_RATE_LIMIT_PER_MIN,
+            std::time::Duration::from_secs(60),
+            10_000,
+        )
+    })
+}
+
+/// Limpia el límite de ejecuciones manuales (tests).
+#[cfg(feature = "test-support")]
+pub fn reset_run_rate_limit() {
+    run_limiter().clear();
+}
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -111,7 +132,8 @@ impl From<FlowRow> for FlowDetail {
         );
         Self {
             summary: f.into(),
-            nodes,
+            // Los valores de cabeceras de `http_request` nunca se devuelven (ver `secrets`).
+            nodes: secrets::redact_nodes(&nodes),
             edges,
             triggers,
             version_note: note,
@@ -441,7 +463,8 @@ async fn create_flow(
 ) -> AppResult<(StatusCode, Json<FlowDetail>)> {
     let name = clean_name(&body.name)?;
     let note = clean_note(body.note)?;
-    let g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
+    let mut g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
+    secrets::seal_from_client(&state.keyring, &mut g, None)?;
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let info = store::load_process_info(&mut tx, &p.org_id, &body.process_id)
@@ -509,6 +532,7 @@ async fn get_flow(
 #[allow(clippy::too_many_arguments)]
 async fn apply_new_version(
     tx: &mut sqlx::PgConnection,
+    keyring: &kimeku_core::crypto::Keyring,
     p: &Principal,
     flow: &FlowRow,
     name: &str,
@@ -518,7 +542,7 @@ async fn apply_new_version(
     extra: Value,
 ) -> AppResult<()> {
     let (summary, _) = change_summary(flow, g, name);
-    store::ensure_version_snapshot(&mut *tx, &flow.id).await?;
+    store::ensure_version_snapshot(&mut *tx, keyring, &flow.id).await?;
     sqlx::query(
         "UPDATE flow_definitions
             SET name = $2, nodes = $3, edges = $4, triggers = $5, version = version + 1,
@@ -568,7 +592,7 @@ async fn update_flow(
 ) -> AppResult<Json<FlowDetail>> {
     let name = clean_name(&body.name)?;
     let note = clean_note(body.note)?;
-    let g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
+    let mut g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
@@ -578,10 +602,13 @@ async fn update_flow(
                 flow.version
             )));
         }
+        // Cifra los valores nuevos; los ocultos (`••••••`) conservan el valor guardado.
+        secrets::seal_from_client(&state.keyring, &mut g, Some(&flow.nodes))?;
         let (_, changed) = change_summary(&flow, &g, &name);
         if changed {
             apply_new_version(
                 &mut tx,
+                &state.keyring,
                 &p,
                 &flow,
                 &name,
@@ -628,7 +655,7 @@ async fn delete_flow(
                 action: "deleted",
                 before: Some(json!({
                     "name": flow.name, "processId": flow.process_id, "version": flow.version,
-                    "nodes": flow.nodes, "edges": flow.edges,
+                    "nodes": secrets::redact_nodes(&flow.nodes), "edges": flow.edges,
                 })),
                 after: None,
                 reason: None,
@@ -811,7 +838,9 @@ async fn get_version(
 ) -> AppResult<Json<VersionDetail>> {
     let mut conn = state.pool.acquire().await?;
     let (flow, _) = authorize_flow(&mut conn, &p, &id, Action::Read, Lock::None).await?;
-    Ok(Json(load_version(&mut conn, &flow, version).await?))
+    let mut v = load_version(&mut conn, &flow, version).await?;
+    v.nodes = secrets::redact_nodes(&v.nodes);
+    Ok(Json(v))
 }
 
 #[utoipa::path(
@@ -830,12 +859,22 @@ async fn diff_versions(
     let to = q.to.unwrap_or(flow.version);
     let a = load_version(&mut conn, &flow, q.from).await?;
     let b = load_version(&mut conn, &flow, to).await?;
+    // Se compara la forma guardada (un secreto cambiado cuenta como cambio) y luego se
+    // ocultan los valores de cabeceras.
+    let mut nodes = diff_collection(&a.nodes, &b.nodes);
+    for v in nodes.added.iter_mut().chain(nodes.removed.iter_mut()) {
+        *v = secrets::redact_node_value(v);
+    }
+    for c in &mut nodes.changed {
+        c.before = secrets::redact_node_value(&c.before);
+        c.after = secrets::redact_node_value(&c.after);
+    }
     Ok(Json(FlowDiff {
         from: q.from,
         to,
         name_changed: a.summary.name != b.summary.name,
         triggers_changed: a.triggers != b.triggers,
-        nodes: diff_collection(&a.nodes, &b.nodes),
+        nodes,
         edges: diff_collection(&a.edges, &b.edges),
     }))
 }
@@ -860,11 +899,14 @@ async fn restore_version(
             return Err(AppError::bad_request("esa ya es la versión actual"));
         }
         let v = load_version(&mut tx, &flow, version).await?;
-        let g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
+        let mut g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
+        // Versiones anteriores al cifrado: sus valores en texto plano se cifran ahora.
+        secrets::seal_plain(&state.keyring, &mut g)?;
         let note = clean_note(body.note)?
             .unwrap_or_else(|| format!("Restaurada desde la versión {version}"));
         apply_new_version(
             &mut tx,
+            &state.keyring,
             &p,
             &flow,
             &v.summary.name,
@@ -1003,6 +1045,9 @@ async fn run_flow(
     if input.to_string().len() > MAX_INPUT_BYTES {
         return Err(AppError::PayloadTooLarge);
     }
+    if !run_limiter().hit(&format!("{}:{}", p.org_id, p.user_id)) {
+        return Err(AppError::TooManyRequests);
+    }
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Execute, Lock::Share).await?;
@@ -1014,7 +1059,15 @@ async fn run_flow(
         } else {
             "manual"
         };
-        let exec_id = store::enqueue(&mut tx, &flow, triggered_by, Some(&p.user_id), input).await?;
+        let exec_id = store::enqueue(
+            &mut tx,
+            &state.keyring,
+            &flow,
+            triggered_by,
+            Some(&p.user_id),
+            input,
+        )
+        .await?;
         activity::record(
             &mut tx,
             &p,

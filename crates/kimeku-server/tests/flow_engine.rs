@@ -462,7 +462,7 @@ async fn cancel_stops_execution() {
         )
         .await;
     assert_eq!(s, 200);
-    let o = engine::run(&ctx.state.pool, &opts(), "w9", &claimed)
+    let o = engine::run(&ctx.state.pool, &ctx.state.keyring, &opts(), "w9", &claimed)
         .await
         .unwrap();
     assert_eq!(o, RunOutcome::Abandoned);
@@ -506,6 +506,25 @@ async fn test_server() -> (String, Arc<AtomicU32>) {
             }),
         )
         .route("/big", get(|| async { "x".repeat(2 * 1024 * 1024) }))
+        .route(
+            "/cookie",
+            get(|| async {
+                (
+                    [
+                        (
+                            axum::http::header::SET_COOKIE,
+                            "session=upstream-secret; HttpOnly",
+                        ),
+                        (axum::http::header::WWW_AUTHENTICATE, "Bearer realm=x"),
+                        (
+                            axum::http::HeaderName::from_static("x-api-token"),
+                            "tok-upstream",
+                        ),
+                    ],
+                    Json(json!({"ok": true})),
+                )
+            }),
+        )
         .route(
             "/redirect",
             get(|| async {
@@ -557,6 +576,21 @@ async fn http_request_with_local_server_and_ssrf() {
         json!({"amount": 7, "secret": "s3cr3t"}),
     )
     .await;
+    // Tras la petición HTTP el worker cede el turno (vuelve a la cola lista) y la siguiente
+    // reclamación termina la ejecución.
+    let r = flow_worker::run_once(&ctx.state, "w1", &opts())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.1, RunOutcome::Yielded);
+    let (status, locked): (String, Option<String>) =
+        sqlx::query_as("SELECT status, locked_by FROM flow_executions WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "RUNNING");
+    assert!(locked.is_none(), "el lease se suelta al ceder el turno");
     let r = flow_worker::run_once(&ctx.state, "w1", &opts())
         .await
         .unwrap()
@@ -639,6 +673,11 @@ async fn http_request_with_local_server_and_ssrf() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(r.1, RunOutcome::Yielded);
+    let r = flow_worker::run_once(&ctx.state, "w1", &opts())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(r.1, RunOutcome::Completed);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     let v = exec(&ctx, &editor, &id).await;
@@ -693,9 +732,7 @@ async fn http_request_with_local_server_and_ssrf() {
     )
     .await;
     let id = run(&ctx, &editor, &redir, Value::Null).await;
-    flow_worker::run_once(&ctx.state, "w1", &opts())
-        .await
-        .unwrap();
+    flow_worker::drain(&ctx.state, "w1", &opts()).await.unwrap();
     let v = exec(&ctx, &editor, &id).await;
     let call = v["nodes"]
         .as_array()
@@ -733,15 +770,21 @@ async fn two_workers_never_run_the_same_execution() {
     // Un worker que no tiene el lease no puede escribir (fencing).
     let stolen = engine::Claimed { ..a.clone() };
     assert_eq!(
-        engine::run(&ctx.state.pool, &opts(), "intruso", &stolen)
-            .await
-            .unwrap(),
+        engine::run(
+            &ctx.state.pool,
+            &ctx.state.keyring,
+            &opts(),
+            "intruso",
+            &stolen
+        )
+        .await
+        .unwrap(),
         RunOutcome::Abandoned
     );
-    engine::run(&ctx.state.pool, &opts(), "wa", &a)
+    engine::run(&ctx.state.pool, &ctx.state.keyring, &opts(), "wa", &a)
         .await
         .unwrap();
-    engine::run(&ctx.state.pool, &opts(), "wb", &b)
+    engine::run(&ctx.state.pool, &ctx.state.keyring, &opts(), "wb", &b)
         .await
         .unwrap();
 
@@ -862,4 +905,130 @@ async fn background_worker_wakes_on_notify() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(status, "COMPLETED");
+}
+
+#[tokio::test]
+async fn http_output_keeps_only_safe_response_headers() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let (base, _) = test_server().await;
+    let flow = create(
+        &ctx,
+        &editor,
+        json!([
+            node("start", "start", json!({})),
+            node(
+                "call",
+                "http_request",
+                json!({"method": "GET", "url": format!("{base}/cookie")})
+            ),
+            node("end", "end", json!({"output": "{{ nodes.call }}"}))
+        ]),
+        json!([edge("1", "start", "call"), edge("2", "call", "end")]),
+    )
+    .await;
+    let id = run(&ctx, &editor, &flow, Value::Null).await;
+    flow_worker::drain(&ctx.state, "w1", &opts()).await.unwrap();
+    let v = exec(&ctx, &editor, &id).await;
+    assert_eq!(v["status"], "COMPLETED", "{v}");
+    let call = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["nodeId"] == "call")
+        .unwrap()
+        .clone();
+    let headers = call["output"]["headers"].as_object().unwrap();
+    assert!(headers.contains_key("content-type"), "{headers:?}");
+    assert_eq!(call["output"]["body"], json!({"ok": true}));
+    let all = v.to_string();
+    for leak in ["upstream-secret", "tok-upstream", "realm", "set-cookie"] {
+        assert!(!all.contains(leak), "{leak} en {all}");
+    }
+    let ctx_json: Value = sqlx::query_scalar("SELECT context FROM flow_executions WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .unwrap();
+    assert!(!ctx_json.to_string().contains("upstream-secret"));
+}
+
+#[tokio::test]
+async fn http_headers_are_decrypted_only_by_the_engine() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let (base, _) = test_server().await;
+    let (n, e) = http_flow(&format!("{base}/echo"), 0);
+    let flow = create(&ctx, &editor, n, e).await;
+    // Guardado cifrado.
+    let stored: Value = sqlx::query_scalar("SELECT nodes FROM flow_definitions WHERE id = $1")
+        .bind(&flow)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .unwrap();
+    assert!(stored.to_string().contains("enc:v2:"), "{stored}");
+    assert!(!stored.to_string().contains("Bearer"), "{stored}");
+    let id = run(&ctx, &editor, &flow, json!({"amount": 1, "secret": "abc"})).await;
+    flow_worker::drain(&ctx.state, "w1", &opts()).await.unwrap();
+    let v = exec(&ctx, &editor, &id).await;
+    assert_eq!(v["output"]["auth"], "Bearer abc", "{v}");
+
+    // Un valor cifrado con otra clave no se puede descifrar: el nodo falla sin enviar nada.
+    let other = kimeku_core::crypto::Keyring::new(vec![
+        kimeku_core::crypto::EncryptionKey::new(
+            "zz",
+            &kimeku_core::crypto::EncryptionKey::generate_b64(),
+        )
+        .unwrap(),
+    ]);
+    let bad = other.encrypt("Bearer x").unwrap();
+    sqlx::query(
+        "UPDATE flow_versions SET nodes = jsonb_set(nodes, '{1,data,headers,Authorization}', jsonb_build_object('enc', $2::text))
+          WHERE flow_id = $1",
+    )
+    .bind(&flow)
+    .bind(&bad)
+    .execute(&ctx.state.pool)
+    .await
+    .unwrap();
+    let id = run(&ctx, &editor, &flow, json!({})).await;
+    flow_worker::drain(&ctx.state, "w1", &opts()).await.unwrap();
+    let v = exec(&ctx, &editor, &id).await;
+    assert_eq!(v["status"], "FAILED", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("descifrar"), "{v}");
+}
+
+#[tokio::test]
+async fn claim_limits_running_executions_per_org() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let (nodes, edges) = condition_flow();
+    let flow = create(&ctx, &editor, nodes, edges).await;
+    for i in 0..4 {
+        run(&ctx, &editor, &flow, json!({"amount": i})).await;
+    }
+    let a = engine::claim(&ctx.state.pool, "wa", 60).await.unwrap();
+    let b = engine::claim(&ctx.state.pool, "wb", 60).await.unwrap();
+    assert!(a.is_some() && b.is_some());
+    // La organización ya tiene MAX_RUNNING_PER_ORG ejecuciones con lease vigente.
+    assert_eq!(engine::MAX_RUNNING_PER_ORG, 2);
+    let c = engine::claim(&ctx.state.pool, "wc", 60).await.unwrap();
+    assert!(
+        c.is_none(),
+        "no se reclama una tercera de la misma organización"
+    );
+    // Al terminar una, se libera el cupo.
+    let a = a.unwrap();
+    let o = engine::run(&ctx.state.pool, &ctx.state.keyring, &opts(), "wa", &a)
+        .await
+        .unwrap();
+    assert_eq!(o, RunOutcome::Completed);
+    let c = engine::claim(&ctx.state.pool, "wc", 60).await.unwrap();
+    assert!(c.is_some());
 }

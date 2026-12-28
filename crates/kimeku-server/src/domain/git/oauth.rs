@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use super::client::json_body;
 use super::{Endpoints, GitError, ProviderKind, http};
 use crate::AppState;
+use crate::domain::flows::store::finish_tx;
 use kimeku_core::crypto::{SecretFormat, ct_eq, generate_secret, sha256};
 
 pub const STATE_COOKIE: &str = "kimeku_oauth_link";
@@ -260,46 +261,49 @@ pub async fn store_link(
     let scope: String = scope.chars().take(500).collect();
 
     let mut tx = state.pool.begin().await?;
-    let owner: Option<String> = sqlx::query_scalar(
-        "SELECT user_id FROM oauth_accounts WHERE provider = $1 AND provider_account_id = $2 FOR UPDATE",
-    )
-    .bind(ep.kind.as_str())
-    .bind(account_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if owner.as_deref().is_some_and(|o| o != user_id) {
-        return Ok(LinkOutcome::LinkedToOtherUser);
-    }
-    sqlx::query("DELETE FROM oauth_accounts WHERE user_id = $1 AND provider = $2 AND provider_account_id <> $3")
+    let r: Result<LinkOutcome, GitError> = async {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT user_id FROM oauth_accounts WHERE provider = $1 AND provider_account_id = $2 FOR UPDATE",
+        )
+        .bind(ep.kind.as_str())
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owner.as_deref().is_some_and(|o| o != user_id) {
+            return Ok(LinkOutcome::LinkedToOtherUser);
+        }
+        sqlx::query("DELETE FROM oauth_accounts WHERE user_id = $1 AND provider = $2 AND provider_account_id <> $3")
+            .bind(user_id)
+            .bind(ep.kind.as_str())
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO oauth_accounts (user_id, provider, provider_account_id, provider_base_url,
+                                         access_token_enc, refresh_token_enc, expires_at, scope)
+             VALUES ($1, $2, $3, $4, $5, $6,
+                     CASE WHEN $7::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $7::bigint) END, $8)
+             ON CONFLICT (provider, provider_account_id) DO UPDATE SET
+               provider_base_url = EXCLUDED.provider_base_url,
+               access_token_enc = EXCLUDED.access_token_enc,
+               refresh_token_enc = EXCLUDED.refresh_token_enc,
+               expires_at = EXCLUDED.expires_at,
+               scope = EXCLUDED.scope",
+        )
         .bind(user_id)
         .bind(ep.kind.as_str())
         .bind(account_id)
+        .bind(base_url)
+        .bind(access_enc)
+        .bind(refresh_enc)
+        .bind(tokens.expires_in)
+        .bind(scope)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "INSERT INTO oauth_accounts (user_id, provider, provider_account_id, provider_base_url,
-                                     access_token_enc, refresh_token_enc, expires_at, scope)
-         VALUES ($1, $2, $3, $4, $5, $6,
-                 CASE WHEN $7::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $7::bigint) END, $8)
-         ON CONFLICT (provider, provider_account_id) DO UPDATE SET
-           provider_base_url = EXCLUDED.provider_base_url,
-           access_token_enc = EXCLUDED.access_token_enc,
-           refresh_token_enc = EXCLUDED.refresh_token_enc,
-           expires_at = EXCLUDED.expires_at,
-           scope = EXCLUDED.scope",
-    )
-    .bind(user_id)
-    .bind(ep.kind.as_str())
-    .bind(account_id)
-    .bind(base_url)
-    .bind(access_enc)
-    .bind(refresh_enc)
-    .bind(tokens.expires_in)
-    .bind(scope)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(LinkOutcome::Linked)
+        Ok(LinkOutcome::Linked)
+    }
+    .await;
+    finish_tx(tx, r).await
 }
 
 /// Token de acceso vigente del usuario para el proveedor (renovándolo si expiró).
@@ -333,54 +337,57 @@ pub async fn access_token(
 
     // Renovar con bloqueo de fila.
     let mut tx = state.pool.begin().await?;
-    let row: Option<(String, String, Option<String>, bool)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} FOR UPDATE")))
-            .bind(user_id)
-            .bind(ep.kind.as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((id, access_enc, refresh_enc, expired)) = row else {
-        return Err(GitError::NotLinked(ep.kind.label()));
-    };
-    if !expired {
-        return decrypt(&access_enc);
+    let r: Result<Zeroizing<String>, GitError> = async {
+        let row: Option<(String, String, Option<String>, bool)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} FOR UPDATE")))
+                .bind(user_id)
+                .bind(ep.kind.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((id, access_enc, refresh_enc, expired)) = row else {
+            return Err(GitError::NotLinked(ep.kind.label()));
+        };
+        if !expired {
+            return decrypt(&access_enc);
+        }
+        let Some(refresh_enc) = refresh_enc else {
+            return Err(GitError::TokenRejected(ep.kind.label()));
+        };
+        let refresh = decrypt(&refresh_enc)?;
+        let redirect = redirect_uri(state, ep.kind);
+        let tokens = token_request(
+            ep,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("redirect_uri", &redirect),
+            ],
+        )
+        .await?;
+        let enc = |v: &str| {
+            state
+                .keyring
+                .encrypt(v)
+                .map_err(|e| GitError::Upstream(anyhow!("cifrar token: {e}")))
+        };
+        let new_access = enc(&tokens.access)?;
+        let new_refresh = tokens.refresh.as_deref().map(|r| enc(r)).transpose()?;
+        sqlx::query(
+            "UPDATE oauth_accounts SET access_token_enc = $2,
+                    refresh_token_enc = COALESCE($3, refresh_token_enc),
+                    expires_at = CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $4::bigint) END
+              WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(new_access)
+        .bind(new_refresh)
+        .bind(tokens.expires_in)
+        .execute(&mut *tx)
+        .await?;
+        Ok(tokens.access)
     }
-    let Some(refresh_enc) = refresh_enc else {
-        return Err(GitError::TokenRejected(ep.kind.label()));
-    };
-    let refresh = decrypt(&refresh_enc)?;
-    let redirect = redirect_uri(state, ep.kind);
-    let tokens = token_request(
-        ep,
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh),
-            ("redirect_uri", &redirect),
-        ],
-    )
-    .await?;
-    let enc = |v: &str| {
-        state
-            .keyring
-            .encrypt(v)
-            .map_err(|e| GitError::Upstream(anyhow!("cifrar token: {e}")))
-    };
-    let new_access = enc(&tokens.access)?;
-    let new_refresh = tokens.refresh.as_deref().map(|r| enc(r)).transpose()?;
-    sqlx::query(
-        "UPDATE oauth_accounts SET access_token_enc = $2,
-                refresh_token_enc = COALESCE($3, refresh_token_enc),
-                expires_at = CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $4::bigint) END
-          WHERE id = $1",
-    )
-    .bind(&id)
-    .bind(new_access)
-    .bind(new_refresh)
-    .bind(tokens.expires_in)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(tokens.access)
+    .await;
+    finish_tx(tx, r).await
 }
 
 /// Revoca el token en el proveedor (mejor esfuerzo; los errores solo se registran).
