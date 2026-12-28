@@ -801,3 +801,450 @@ async fn openapi_documents_flow_routes() {
         assert!(v["paths"][p].is_object(), "falta {p}");
     }
 }
+
+// ───────────────────────── secretos en cabeceras ─────────────────────────
+
+const REDACTED: &str = "••••••";
+
+fn http_graph(auth: &str) -> (Value, Value) {
+    (
+        json!([
+            node("start", "start", json!({})),
+            node(
+                "call",
+                "http_request",
+                json!({
+                    "method": "POST",
+                    "url": "https://api.example.com/v1/items?q={{ input.q }}",
+                    "headers": {"Authorization": auth, "X-Trace": "", "X-Static": "fijo"}
+                })
+            ),
+            node("end", "end", json!({}))
+        ]),
+        json!([edge("e1", "start", "call"), edge("e2", "call", "end")]),
+    )
+}
+
+fn call_headers(nodes: &Value) -> Value {
+    nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "call")
+        .unwrap()["data"]["headers"]
+        .clone()
+}
+
+async fn stored_nodes(ctx: &TestCtx, sql: &str, id: &str) -> Vec<String> {
+    sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql.to_string()))
+        .bind(id)
+        .fetch_all(&ctx.state.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn http_header_secrets_are_encrypted_and_redacted() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let viewer = ctx.user("VIEWER", None).await;
+    let pid = process(&ctx, &ctx.org_id, None).await;
+    let secret = "Bearer sk_live_SUPERSECRETO";
+    let (nodes, edges) = http_graph(secret);
+    let (s, v) = ctx
+        .request(
+            "POST",
+            "/api/flows",
+            Some(&editor),
+            Some(json!({"processId": pid, "name": "HTTP", "nodes": nodes, "edges": edges})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert!(!v.to_string().contains("SUPERSECRETO"), "{v}");
+    let h = call_headers(&v["nodes"]);
+    assert_eq!(h["Authorization"], REDACTED);
+    assert_eq!(h["X-Static"], REDACTED);
+    assert_eq!(h["X-Trace"], "");
+
+    // En la BD: cifrado (enc:v2), nunca en claro.
+    let db = stored_nodes(
+        &ctx,
+        "SELECT nodes FROM flow_definitions WHERE id = $1",
+        &id,
+    )
+    .await;
+    assert!(!db[0].contains("SUPERSECRETO"), "{}", db[0]);
+    assert!(db[0].contains("enc:v2:"), "{}", db[0]);
+
+    // Ningún lector ve el secreto ni el texto cifrado.
+    for u in [&editor, &viewer] {
+        let (s, v) = ctx
+            .request("GET", &format!("/api/flows/{id}"), Some(u), None)
+            .await;
+        assert_eq!(s, 200);
+        let txt = v.to_string();
+        assert!(
+            !txt.contains("SUPERSECRETO") && !txt.contains("enc:v2"),
+            "{txt}"
+        );
+        let call = v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "call")
+            .unwrap()
+            .clone();
+        assert_eq!(call["data"]["headers"]["Authorization"], REDACTED);
+        assert_eq!(
+            call["data"]["secretHeaders"],
+            json!(["Authorization", "X-Static"])
+        );
+    }
+
+    // Reenviar el nodo tal como llegó (con `••••••` y `secretHeaders`) conserva el valor
+    // guardado; cambiar solo el nombre no crea cambios en los nodos.
+    let (_, cur) = ctx
+        .request("GET", &format!("/api/flows/{id}"), Some(&editor), None)
+        .await;
+    let before_db = stored_nodes(
+        &ctx,
+        "SELECT nodes FROM flow_definitions WHERE id = $1",
+        &id,
+    )
+    .await;
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/flows/{id}"),
+            Some(&editor),
+            Some(json!({"name": "HTTP 2", "nodes": cur["nodes"], "edges": cur["edges"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["version"], 2);
+    let after_db = stored_nodes(
+        &ctx,
+        "SELECT nodes FROM flow_definitions WHERE id = $1",
+        &id,
+    )
+    .await;
+    assert_eq!(before_db, after_db, "el cifrado guardado se conserva");
+    let (_, d) = ctx
+        .request(
+            "GET",
+            &format!("/api/flows/{id}/diff?from=1&to=2"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(d["nodes"]["changed"].as_array().unwrap().len(), 0, "{d}");
+
+    // Un valor nuevo se cifra y el diff muestra el cambio, sin valores.
+    let (mut n2, e2) = http_graph("Bearer sk_live_OTROSECRETO");
+    n2[1]["data"]["headers"]["X-Static"] = json!(REDACTED);
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/flows/{id}"),
+            Some(&editor),
+            Some(json!({"name": "HTTP 2", "nodes": n2, "edges": e2})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["version"], 3);
+    let (_, d) = ctx
+        .request(
+            "GET",
+            &format!("/api/flows/{id}/diff?from=1"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(d["nodes"]["changed"].as_array().unwrap().len(), 1, "{d}");
+    let txt = d.to_string();
+    assert!(!txt.contains("SECRETO") && !txt.contains("enc:v2"), "{txt}");
+
+    // Versiones: almacenadas cifradas y devueltas ocultas.
+    let snaps = stored_nodes(
+        &ctx,
+        "SELECT nodes FROM flow_versions WHERE flow_id = $1",
+        &id,
+    )
+    .await;
+    assert!(!snaps.is_empty());
+    for s in &snaps {
+        assert!(!s.contains("SECRETO"), "{s}");
+    }
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/flows/{id}/versions/1"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(call_headers(&v["nodes"])["Authorization"], REDACTED);
+    assert!(!v.to_string().contains("enc:v2"));
+
+    // Restaurar la versión 1 recupera su valor cifrado (el motor lo descifra).
+    let (s, v) = ctx
+        .request(
+            "POST",
+            &format!("/api/flows/{id}/versions/1/restore"),
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (enc,): (String,) = sqlx::query_as(
+        "SELECT nodes->1->'data'->'headers'->'Authorization'->>'enc' FROM flow_definitions WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(ctx.state.keyring.decrypt(&enc).unwrap().as_str(), secret);
+
+    // `••••••` en una cabecera sin valor guardado → 400; valores cifrados del cliente → 400.
+    let (mut n3, e3) = http_graph(REDACTED);
+    n3[1]["data"]["headers"] = json!({"X-Nueva": REDACTED});
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/flows/{id}"),
+            Some(&editor),
+            Some(json!({"name": "HTTP 2", "nodes": n3, "edges": e3.clone()})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    let mut n4 = n3.clone();
+    n4[1]["data"]["headers"] = json!({"Authorization": {"enc": enc}});
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/flows/{id}"),
+            Some(&editor),
+            Some(json!({"name": "HTTP 2", "nodes": n4, "edges": e3})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+
+    // El registro de actividad tampoco guarda el secreto.
+    let (s, _) = ctx
+        .request(
+            "DELETE",
+            &format!("/api/flows/{id}"),
+            Some(&ctx.user("ADMIN", None).await),
+            None,
+        )
+        .await;
+    assert_eq!(s, 204);
+    let logs: Vec<Option<Value>> = sqlx::query_scalar(
+        "SELECT before FROM activity_log WHERE entity_type = 'flow' AND entity_id = $1",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .unwrap();
+    for l in logs.into_iter().flatten() {
+        let t = l.to_string();
+        assert!(!t.contains("SECRETO") && !t.contains("enc:v2"), "{t}");
+    }
+}
+
+#[tokio::test]
+async fn legacy_plaintext_headers_are_redacted_and_sealed() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let viewer = ctx.user("VIEWER", None).await;
+    let pid = process(&ctx, &ctx.org_id, None).await;
+    let (nodes, edges) = http_graph("Bearer LEGADO_EN_CLARO");
+    // Definición anterior al cifrado (texto plano en la BD).
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO flow_definitions (org_id, process_id, name, nodes, edges, triggers, active)
+         VALUES ($1, $2, 'Antiguo', $3, $4, '[]', true) RETURNING id",
+    )
+    .bind(&ctx.org_id)
+    .bind(&pid)
+    .bind(&nodes)
+    .bind(&edges)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .unwrap();
+    let (s, v) = ctx
+        .request("GET", &format!("/api/flows/{id}"), Some(&viewer), None)
+        .await;
+    assert_eq!(s, 200);
+    assert!(!v.to_string().contains("LEGADO"), "{v}");
+    assert_eq!(call_headers(&v["nodes"])["Authorization"], REDACTED);
+
+    // Al ejecutarse, la instantánea de la versión se guarda cifrada.
+    let (s, v) = ctx
+        .request("POST", &format!("/api/flows/{id}/run"), Some(&editor), None)
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let snaps = stored_nodes(
+        &ctx,
+        "SELECT nodes FROM flow_versions WHERE flow_id = $1",
+        &id,
+    )
+    .await;
+    assert_eq!(snaps.len(), 1);
+    assert!(
+        !snaps[0].contains("LEGADO") && snaps[0].contains("enc:v2:"),
+        "{}",
+        snaps[0]
+    );
+
+    // Al guardar (reenviando `••••••`), la definición queda cifrada con el mismo valor.
+    let (_, cur) = ctx
+        .request("GET", &format!("/api/flows/{id}"), Some(&editor), None)
+        .await;
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/flows/{id}"),
+            Some(&editor),
+            Some(json!({"name": "Antiguo", "nodes": cur["nodes"], "edges": cur["edges"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (enc,): (String,) = sqlx::query_as(
+        "SELECT nodes->1->'data'->'headers'->'Authorization'->>'enc' FROM flow_definitions WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx.state.keyring.decrypt(&enc).unwrap().as_str(),
+        "Bearer LEGADO_EN_CLARO"
+    );
+}
+
+#[tokio::test]
+async fn http_url_authority_cannot_be_templated() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let pid = process(&ctx, &ctx.org_id, None).await;
+    for (url, ok) in [
+        ("https://{{ input.host }}/x", false),
+        ("https://api.example.com{{ input.suffix }}/x", false),
+        ("https://{{ input.user }}@api.example.com/x", false),
+        ("https://api.example.com:{{ input.port }}/x", false),
+        ("http://{{input.h}}", false),
+        (
+            "https://api.example.com/{{ input.path }}?q={{ input.q }}#{{ input.f }}",
+            true,
+        ),
+        ("https://api.example.com?q={{ input.q }}", true),
+    ] {
+        let (mut nodes, edges) = http_graph("x");
+        nodes[1]["data"]["url"] = json!(url);
+        let (s, v) = ctx
+            .request(
+                "POST",
+                "/api/flows",
+                Some(&editor),
+                Some(json!({"processId": pid, "name": "U", "nodes": nodes, "edges": edges})),
+            )
+            .await;
+        if ok {
+            assert_eq!(s, StatusCode::CREATED, "{url}: {v}");
+        } else {
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{url}: {v}");
+            assert!(v.to_string().contains("plantillas"), "{v}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_runs_are_rate_limited_per_user() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let editor = ctx.user("EDITOR", None).await;
+    let other = ctx.user("EDITOR", None).await;
+    let pid = process(&ctx, &ctx.org_id, None).await;
+    let flow = create_flow(&ctx, &editor, &pid).await;
+    let id = flow["id"].as_str().unwrap();
+    for i in 0..kimeku_server::routes::flows::RUN_RATE_LIMIT_PER_MIN {
+        let (s, v) = ctx
+            .request("POST", &format!("/api/flows/{id}/run"), Some(&editor), None)
+            .await;
+        assert_eq!(s, 202, "run {i}: {v}");
+    }
+    let (s, _) = ctx
+        .request("POST", &format!("/api/flows/{id}/run"), Some(&editor), None)
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    // Otro usuario no comparte el límite.
+    let (s, _) = ctx
+        .request("POST", &format!("/api/flows/{id}/run"), Some(&other), None)
+        .await;
+    assert_eq!(s, 202);
+}
+
+fn with_peer(mut req: Request<Body>, ip: &str) -> Request<Body> {
+    let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
+    req
+}
+
+#[tokio::test]
+async fn webhook_rejects_malformed_ids_and_limits_per_ip() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    // Id con forma no válida → 404 (sin consultar la BD).
+    let (s, _) = webhook(&ctx, "/api/webhooks/flows/no-es-un-id", Some("x"), "{}").await;
+    assert_eq!(s, 404);
+    let (s, _) = webhook(
+        &ctx,
+        "/api/webhooks/flows/%27%20OR%201%3D1",
+        Some("x"),
+        "{}",
+    )
+    .await;
+    assert_eq!(s, 404);
+
+    // Límite global por IP de la conexión, antes de mirar el flow.
+    let ip = "203.0.113.41";
+    let req = || {
+        with_peer(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webhooks/flows/no-es-un-id")
+                .header("X-Kimeku-Webhook-Token", "x")
+                .body(Body::from("{}"))
+                .unwrap(),
+            ip,
+        )
+    };
+    for _ in 0..kimeku_server::routes::webhooks::IP_RATE_LIMIT_PER_MIN {
+        assert_eq!(ctx.raw(req()).await.status(), 404);
+    }
+    assert_eq!(ctx.raw(req()).await.status(), 429);
+    // Otra IP no se ve afectada.
+    let other = with_peer(
+        Request::builder()
+            .method("POST")
+            .uri("/api/webhooks/flows/no-es-un-id")
+            .body(Body::from("{}"))
+            .unwrap(),
+        "203.0.113.42",
+    );
+    assert_eq!(ctx.raw(other).await.status(), 404);
+}

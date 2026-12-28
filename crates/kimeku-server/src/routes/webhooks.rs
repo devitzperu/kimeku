@@ -7,11 +7,14 @@
 //! - Flow inexistente, inactivo, sin token configurado o token incorrecto → la **misma**
 //!   respuesta 404 (no se revela si el flow existe).
 //! - Cuerpo JSON de hasta 1 MiB (vacío = `null`).
-//! - Límite en memoria por flow: 60 disparos válidos/min y 60 intentos fallidos/min.
+//! - Límites en memoria (por instancia): 300 peticiones/min por IP de la conexión (antes de
+//!   consultar la BD) y, por flow, 60 disparos válidos/min y 60 intentos fallidos/min. Con
+//!   el mapa lleno se descartan las ventanas caducadas y luego la más antigua.
+//! - Un id con forma no válida (ni UUID ni cuid) responde 404 sin consultar la BD.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::net::IpAddr;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -23,13 +26,19 @@ use utoipa_axum::routes;
 
 use super::flows::{ExecutionCreated, MAX_INPUT_BYTES};
 use crate::activity::{self, Entry};
+use crate::auth::ClientIp;
+use crate::domain::flows::limiter::{WindowLimiter, looks_like_id};
 use crate::domain::flows::store::{self, Lock, finish_tx};
 use crate::{AppError, AppResult, AppState};
 
 pub const TOKEN_HEADER: &str = "x-kimeku-webhook-token";
 /// Disparos por minuto y flow.
 pub const RATE_LIMIT_PER_MIN: u32 = 60;
+/// Peticiones por minuto e IP (todas, válidas o no), antes de mirar la BD.
+pub const IP_RATE_LIMIT_PER_MIN: u32 = 300;
 const MAX_TRACKED_FLOWS: usize = 10_000;
+const MAX_TRACKED_IPS: usize = 10_000;
+const MINUTE: Duration = Duration::from_secs(60);
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(trigger_flow))
@@ -37,52 +46,47 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 // ───────────────────────── límite de frecuencia ─────────────────────────
 
-#[derive(Clone, Copy)]
-struct Window {
-    start: Instant,
-    count: u32,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Bucket {
     Accepted,
     Rejected,
 }
 
-fn limiter() -> &'static Mutex<HashMap<(String, Bucket), Window>> {
-    static L: OnceLock<Mutex<HashMap<(String, Bucket), Window>>> = OnceLock::new();
-    L.get_or_init(|| Mutex::new(HashMap::new()))
+fn flow_limiter(bucket: Bucket) -> &'static WindowLimiter {
+    static ACCEPTED: OnceLock<WindowLimiter> = OnceLock::new();
+    static REJECTED: OnceLock<WindowLimiter> = OnceLock::new();
+    let cell = match bucket {
+        Bucket::Accepted => &ACCEPTED,
+        Bucket::Rejected => &REJECTED,
+    };
+    cell.get_or_init(|| WindowLimiter::new(RATE_LIMIT_PER_MIN, MINUTE, MAX_TRACKED_FLOWS))
+}
+
+fn ip_limiter() -> &'static WindowLimiter {
+    static L: OnceLock<WindowLimiter> = OnceLock::new();
+    L.get_or_init(|| WindowLimiter::new(IP_RATE_LIMIT_PER_MIN, MINUTE, MAX_TRACKED_IPS))
 }
 
 /// Cuenta un intento; `false` si se superó el límite del minuto.
 fn rate_ok(flow_id: &str, bucket: Bucket) -> bool {
-    let mut map = limiter().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if map.len() > MAX_TRACKED_FLOWS {
-        map.retain(|_, w| now.duration_since(w.start) < Duration::from_secs(60));
-        if map.len() > MAX_TRACKED_FLOWS {
-            map.clear();
-        }
+    flow_limiter(bucket).hit(flow_id)
+}
+
+/// Límite global por IP (conexión TCP), antes de consultar la BD.
+fn ip_ok(ip: Option<IpAddr>) -> bool {
+    match ip {
+        Some(ip) => ip_limiter().hit(&ip.to_string()),
+        // Sin información de conexión (solo en tests): sin límite por IP.
+        None => true,
     }
-    let key = (flow_id.chars().take(100).collect::<String>(), bucket);
-    let w = map.entry(key).or_insert(Window {
-        start: now,
-        count: 0,
-    });
-    if now.duration_since(w.start) >= Duration::from_secs(60) {
-        *w = Window {
-            start: now,
-            count: 0,
-        };
-    }
-    w.count += 1;
-    w.count <= RATE_LIMIT_PER_MIN
 }
 
 /// Limpia el estado del limitador (tests).
 #[cfg(feature = "test-support")]
 pub fn reset_rate_limit() {
-    limiter().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    flow_limiter(Bucket::Accepted).clear();
+    flow_limiter(Bucket::Rejected).clear();
+    ip_limiter().clear();
 }
 
 fn query_has_token(q: Option<&str>) -> bool {
@@ -110,6 +114,7 @@ fn query_has_token(q: Option<&str>) -> bool {
 )]
 async fn trigger_flow(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(id): Path<String>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
@@ -119,6 +124,12 @@ async fn trigger_flow(
         return Err(AppError::bad_request(
             "el token se envía en la cabecera X-Kimeku-Webhook-Token, nunca en la URL",
         ));
+    }
+    if !ip_ok(ip) {
+        return Err(AppError::TooManyRequests);
+    }
+    if !looks_like_id(&id) {
+        return Err(AppError::NotFound);
     }
     let provided = headers
         .get(TOKEN_HEADER)
@@ -180,7 +191,8 @@ async fn trigger_flow(
         if !still_ok {
             return Err(AppError::NotFound);
         }
-        let exec_id = store::enqueue(&mut tx, &flow, "webhook", None, input).await?;
+        let exec_id =
+            store::enqueue(&mut tx, &state.keyring, &flow, "webhook", None, input).await?;
         activity::record_system(
             &mut tx,
             &org_id,
@@ -229,5 +241,16 @@ mod tests {
         assert!(!rate_ok(id, Bucket::Accepted));
         assert!(rate_ok(id, Bucket::Rejected));
         assert!(rate_ok("otro", Bucket::Accepted));
+    }
+
+    #[test]
+    fn rate_limit_per_ip() {
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        for _ in 0..IP_RATE_LIMIT_PER_MIN {
+            assert!(ip_ok(Some(ip)));
+        }
+        assert!(!ip_ok(Some(ip)));
+        assert!(ip_ok(Some("198.51.100.78".parse().unwrap())));
+        assert!(ip_ok(None));
     }
 }

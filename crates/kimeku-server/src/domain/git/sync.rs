@@ -19,6 +19,7 @@ use super::client::{GitClient, RemoteFile};
 use super::{GitError, ProviderKind, join_repo_path};
 use crate::AppState;
 use crate::activity::{self, Entry};
+use crate::domain::flows::store::finish_tx;
 
 /// (cached_code, last_sha, last_commit_sha, path)
 type BlockRow = (String, Option<String>, Option<String>, Option<String>);
@@ -187,159 +188,163 @@ pub async fn sync_binding(
 
     // 2) Aplicar en una transacción.
     let mut tx = state.pool.begin().await?;
-    let version: i32 = sqlx::query_scalar(
-        "SELECT version FROM processes WHERE id = $1 AND org_id = $2 FOR UPDATE",
-    )
-    .bind(&binding.process_id)
-    .bind(&binding.org_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    struct Change<'r> {
-        id: &'r str,
-        remote: &'r RemoteFile,
-        content_changed: bool,
-        before_sha: Option<String>,
-        before_commit: Option<String>,
-    }
-    let mut changes: Vec<Change> = Vec::new();
-    for (id, remote) in &fetched {
-        let row: Option<BlockRow> = sqlx::query_as(
-            "SELECT cached_code, last_sha, last_commit_sha, path FROM process_code_blocks
-              WHERE id = $1 AND process_id = $2 FOR UPDATE",
+    let r: Result<_, GitError> = async {
+        let version: i32 = sqlx::query_scalar(
+            "SELECT version FROM processes WHERE id = $1 AND org_id = $2 FOR UPDATE",
         )
-        .bind(id)
         .bind(&binding.process_id)
-        .fetch_optional(&mut *tx)
+        .bind(&binding.org_id)
+        .fetch_one(&mut *tx)
         .await?;
-        let Some((cached, last_sha, last_commit, path)) = row else {
-            continue; // borrado mientras tanto
-        };
-        let content_changed = cached != remote.content;
-        let meta_changed = last_sha.as_deref() != Some(remote.sha.as_str())
-            || last_commit.as_deref() != Some(remote.commit_sha.as_str());
-        results.push(BlockSync {
-            code_block_id: id.clone(),
-            path,
-            status: if content_changed {
-                "updated"
-            } else {
-                "unchanged"
-            },
-            error: None,
-        });
-        if content_changed || meta_changed {
-            changes.push(Change {
-                id,
-                remote,
-                content_changed,
-                before_sha: last_sha,
-                before_commit: last_commit,
+
+        struct Change<'r> {
+            id: &'r str,
+            remote: &'r RemoteFile,
+            content_changed: bool,
+            before_sha: Option<String>,
+            before_commit: Option<String>,
+        }
+        let mut changes: Vec<Change> = Vec::new();
+        for (id, remote) in &fetched {
+            let row: Option<BlockRow> = sqlx::query_as(
+                "SELECT cached_code, last_sha, last_commit_sha, path FROM process_code_blocks
+                  WHERE id = $1 AND process_id = $2 FOR UPDATE",
+            )
+            .bind(id)
+            .bind(&binding.process_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((cached, last_sha, last_commit, path)) = row else {
+                continue; // borrado mientras tanto
+            };
+            let content_changed = cached != remote.content;
+            let meta_changed = last_sha.as_deref() != Some(remote.sha.as_str())
+                || last_commit.as_deref() != Some(remote.commit_sha.as_str());
+            results.push(BlockSync {
+                code_block_id: id.clone(),
+                path,
+                status: if content_changed {
+                    "updated"
+                } else {
+                    "unchanged"
+                },
+                error: None,
             });
-        }
-    }
-
-    let any_content = changes.iter().any(|c| c.content_changed);
-    let commit_sha = commit_hint
-        .map(str::to_owned)
-        .or_else(|| {
-            changes
-                .iter()
-                .find(|c| c.content_changed)
-                .map(|c| c.remote.commit_sha.clone())
-        })
-        .filter(|s| !s.is_empty());
-    let kind = binding.kind();
-    let note = format!(
-        "Sincronizado desde {} {}",
-        kind.label(),
-        commit_sha.as_deref().map(short).unwrap_or("")
-    )
-    .trim_end()
-    .to_string();
-
-    let mut new_version = version;
-    if any_content {
-        let snapshot = process_snapshot(&mut tx, &binding.process_id).await?;
-        let edited_by = match actor {
-            Actor::User(p) => Some(p.user_id.as_str()),
-            Actor::System => None,
-        };
-        sqlx::query(
-            "INSERT INTO process_versions (process_id, version, data, note, edited_by)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (process_id, version) DO NOTHING",
-        )
-        .bind(&binding.process_id)
-        .bind(version)
-        .bind(&snapshot)
-        .bind(&note)
-        .bind(edited_by)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for c in &changes {
-        sqlx::query(
-            "UPDATE process_code_blocks SET cached_code = $2, last_sha = $3, last_commit_sha = $4 WHERE id = $1",
-        )
-        .bind(c.id)
-        .bind(&c.remote.content)
-        .bind(&c.remote.sha)
-        .bind(&c.remote.commit_sha)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    if any_content {
-        new_version = match actor {
-            Actor::User(p) => {
-                sqlx::query_scalar(
-                    "UPDATE processes SET version = version + 1, updated_by = $2 WHERE id = $1 RETURNING version",
-                )
-                .bind(&binding.process_id)
-                .bind(&p.user_id)
-                .fetch_one(&mut *tx)
-                .await?
+            if content_changed || meta_changed {
+                changes.push(Change {
+                    id,
+                    remote,
+                    content_changed,
+                    before_sha: last_sha,
+                    before_commit: last_commit,
+                });
             }
-            Actor::System => {
-                sqlx::query_scalar(
-                    "UPDATE processes SET version = version + 1 WHERE id = $1 RETURNING version",
-                )
-                .bind(&binding.process_id)
-                .fetch_one(&mut *tx)
-                .await?
-            }
-        };
-        let before = json!({
-            "version": version,
-            "codeBlocks": changes.iter().filter(|c| c.content_changed).map(|c| json!({
-                "id": c.id, "lastSha": c.before_sha, "lastCommitSha": c.before_commit,
-            })).collect::<Vec<_>>(),
-        });
-        let after = json!({
-            "version": new_version,
-            "provider": kind.as_str(),
-            "repo": binding.repo_full_name,
-            "branch": binding.default_branch,
-            "commitSha": commit_sha,
-            "codeBlocks": changes.iter().filter(|c| c.content_changed).map(|c| json!({
-                "id": c.id, "lastSha": c.remote.sha, "lastCommitSha": c.remote.commit_sha,
-            })).collect::<Vec<_>>(),
-        });
-        let entry = Entry {
-            entity_type: "process",
-            entity_id: &binding.process_id,
-            action: "synced",
-            before: Some(before),
-            after: Some(after),
-            reason: Some(&note),
-        };
-        match actor {
-            Actor::User(p) => activity::record(&mut tx, p, entry).await?,
-            Actor::System => activity::record_system(&mut tx, &binding.org_id, entry).await?,
         }
+
+        let any_content = changes.iter().any(|c| c.content_changed);
+        let commit_sha = commit_hint
+            .map(str::to_owned)
+            .or_else(|| {
+                changes
+                    .iter()
+                    .find(|c| c.content_changed)
+                    .map(|c| c.remote.commit_sha.clone())
+            })
+            .filter(|s| !s.is_empty());
+        let kind = binding.kind();
+        let note = format!(
+            "Sincronizado desde {} {}",
+            kind.label(),
+            commit_sha.as_deref().map(short).unwrap_or("")
+        )
+        .trim_end()
+        .to_string();
+
+        let mut new_version = version;
+        if any_content {
+            let snapshot = process_snapshot(&mut tx, &binding.process_id).await?;
+            let edited_by = match actor {
+                Actor::User(p) => Some(p.user_id.as_str()),
+                Actor::System => None,
+            };
+            sqlx::query(
+                "INSERT INTO process_versions (process_id, version, data, note, edited_by)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (process_id, version) DO NOTHING",
+            )
+            .bind(&binding.process_id)
+            .bind(version)
+            .bind(&snapshot)
+            .bind(&note)
+            .bind(edited_by)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for c in &changes {
+            sqlx::query(
+                "UPDATE process_code_blocks SET cached_code = $2, last_sha = $3, last_commit_sha = $4 WHERE id = $1",
+            )
+            .bind(c.id)
+            .bind(&c.remote.content)
+            .bind(&c.remote.sha)
+            .bind(&c.remote.commit_sha)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if any_content {
+            new_version = match actor {
+                Actor::User(p) => {
+                    sqlx::query_scalar(
+                        "UPDATE processes SET version = version + 1, updated_by = $2 WHERE id = $1 RETURNING version",
+                    )
+                    .bind(&binding.process_id)
+                    .bind(&p.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                }
+                Actor::System => {
+                    sqlx::query_scalar(
+                        "UPDATE processes SET version = version + 1 WHERE id = $1 RETURNING version",
+                    )
+                    .bind(&binding.process_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                }
+            };
+            let before = json!({
+                "version": version,
+                "codeBlocks": changes.iter().filter(|c| c.content_changed).map(|c| json!({
+                    "id": c.id, "lastSha": c.before_sha, "lastCommitSha": c.before_commit,
+                })).collect::<Vec<_>>(),
+            });
+            let after = json!({
+                "version": new_version,
+                "provider": kind.as_str(),
+                "repo": binding.repo_full_name,
+                "branch": binding.default_branch,
+                "commitSha": commit_sha,
+                "codeBlocks": changes.iter().filter(|c| c.content_changed).map(|c| json!({
+                    "id": c.id, "lastSha": c.remote.sha, "lastCommitSha": c.remote.commit_sha,
+                })).collect::<Vec<_>>(),
+            });
+            let entry = Entry {
+                entity_type: "process",
+                entity_id: &binding.process_id,
+                action: "synced",
+                before: Some(before),
+                after: Some(after),
+                reason: Some(&note),
+            };
+            match actor {
+                Actor::User(p) => activity::record(&mut tx, p, entry).await?,
+                Actor::System => activity::record_system(&mut tx, &binding.org_id, entry).await?,
+            }
+        }
+        Ok((any_content, new_version, commit_sha))
     }
-    tx.commit().await?;
+    .await;
+    let (any_content, new_version, commit_sha) = finish_tx(tx, r).await?;
 
     Ok(SyncOutcome {
         changed: any_content,

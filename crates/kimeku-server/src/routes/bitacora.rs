@@ -24,6 +24,7 @@ use crate::activity::{self, Entry};
 use crate::attachments::{self, AttachmentView, Parent};
 use crate::auth::Auth;
 use crate::domain::files::{self as fdom, ownership};
+use crate::domain::flows::store::finish_tx;
 use crate::domain::historial::timeline::{self, ActivityPage, TimelineQuery};
 use crate::domain::historial::ts;
 use crate::{AppError, AppResult, AppState};
@@ -596,125 +597,129 @@ async fn update_bitacora(
     Json(body): Json<UpdateBitacora>,
 ) -> AppResult<Json<BitacoraDetail>> {
     let mut tx = state.pool.begin().await?;
-    // Bloquea la fila: dos ediciones simultáneas no pueden tomar el mismo número de versión.
-    let locked: Option<i32> = sqlx::query_scalar(
-        "SELECT version FROM bitacoras WHERE id = $1 AND org_id = $2 FOR UPDATE",
-    )
-    .bind(&id)
-    .bind(&p.org_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(current_version) = locked else {
-        return Err(AppError::NotFound);
-    };
-    let res = load_resource(&mut tx, &p, &id).await?;
-    can(&p, Action::Update, &res)?;
-    let Resource::Bitacora { author_id, .. } = &res else {
-        return Err(AppError::NotFound);
-    };
-    let author_id = author_id.clone();
-
-    let title = body.title.as_deref().map(validate_title).transpose()?;
-    let description = body
-        .description
-        .as_deref()
-        .map(|d| validate_text(Some(d), MAX_DESCRIPTION, "la descripción"))
-        .transpose()?;
-    let note = validate_text(body.note.as_deref(), MAX_NOTE, "la nota")?;
-    let process_ids = body
-        .process_ids
-        .as_deref()
-        .map(|ids| validate_ids(ids, MAX_PROCESSES, "procesos"))
-        .transpose()?;
-    let add = validate_ids(
-        &body.add_file_ids,
-        attachments::MAX_FILES_PER_REQUEST,
-        "archivos",
-    )?;
-    let remove = validate_ids(
-        &body.remove_file_ids,
-        attachments::MAX_FILES_PER_REQUEST,
-        "archivos",
-    )?;
-    if title.is_none()
-        && description.is_none()
-        && process_ids.is_none()
-        && add.is_empty()
-        && remove.is_empty()
-    {
-        return Err(AppError::bad_request("no hay cambios"));
-    }
-    if let Some(ids) = &process_ids {
-        let processes = visible_processes(&mut tx, &p, ids).await?;
-        // Con los nuevos procesos también debe poder editarla.
-        can(
-            &p,
-            Action::Update,
-            &Resource::Bitacora {
-                org_id: p.org_id.clone(),
-                author_id,
-                processes,
-            },
-        )?;
-    }
-
-    let before = snapshot(&mut tx, &id).await?;
-    sqlx::query(
-        "INSERT INTO bitacora_versions (bitacora_id, version, data, note, edited_by)
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(&id)
-    .bind(current_version)
-    .bind(&before)
-    .bind(&note)
-    .bind(&p.user_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE bitacoras SET
-           title = COALESCE($2, title),
-           description = CASE WHEN $3 THEN $4 ELSE description END,
-           version = version + 1
-         WHERE id = $1 AND org_id = $5",
-    )
-    .bind(&id)
-    .bind(&title)
-    .bind(description.is_some())
-    .bind(description.clone().flatten())
-    .bind(&p.org_id)
-    .execute(&mut *tx)
-    .await?;
-    if let Some(ids) = &process_ids {
-        sqlx::query("DELETE FROM bitacora_processes WHERE bitacora_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO bitacora_processes (bitacora_id, process_id) SELECT $1, unnest($2::text[])",
+    let r: AppResult<_> = async {
+        // Bloquea la fila: dos ediciones simultáneas no pueden tomar el mismo número de versión.
+        let locked: Option<i32> = sqlx::query_scalar(
+            "SELECT version FROM bitacoras WHERE id = $1 AND org_id = $2 FOR UPDATE",
         )
         .bind(&id)
-        .bind(ids)
+        .bind(&p.org_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current_version) = locked else {
+            return Err(AppError::NotFound);
+        };
+        let res = load_resource(&mut tx, &p, &id).await?;
+        can(&p, Action::Update, &res)?;
+        let Resource::Bitacora { author_id, .. } = &res else {
+            return Err(AppError::NotFound);
+        };
+        let author_id = author_id.clone();
+
+        let title = body.title.as_deref().map(validate_title).transpose()?;
+        let description = body
+            .description
+            .as_deref()
+            .map(|d| validate_text(Some(d), MAX_DESCRIPTION, "la descripción"))
+            .transpose()?;
+        let note = validate_text(body.note.as_deref(), MAX_NOTE, "la nota")?;
+        let process_ids = body
+            .process_ids
+            .as_deref()
+            .map(|ids| validate_ids(ids, MAX_PROCESSES, "procesos"))
+            .transpose()?;
+        let add = validate_ids(
+            &body.add_file_ids,
+            attachments::MAX_FILES_PER_REQUEST,
+            "archivos",
+        )?;
+        let remove = validate_ids(
+            &body.remove_file_ids,
+            attachments::MAX_FILES_PER_REQUEST,
+            "archivos",
+        )?;
+        if title.is_none()
+            && description.is_none()
+            && process_ids.is_none()
+            && add.is_empty()
+            && remove.is_empty()
+        {
+            return Err(AppError::bad_request("no hay cambios"));
+        }
+        if let Some(ids) = &process_ids {
+            let processes = visible_processes(&mut tx, &p, ids).await?;
+            // Con los nuevos procesos también debe poder editarla.
+            can(
+                &p,
+                Action::Update,
+                &Resource::Bitacora {
+                    org_id: p.org_id.clone(),
+                    author_id,
+                    processes,
+                },
+            )?;
+        }
+
+        let before = snapshot(&mut tx, &id).await?;
+        sqlx::query(
+            "INSERT INTO bitacora_versions (bitacora_id, version, data, note, edited_by)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&id)
+        .bind(current_version)
+        .bind(&before)
+        .bind(&note)
+        .bind(&p.user_id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE bitacoras SET
+               title = COALESCE($2, title),
+               description = CASE WHEN $3 THEN $4 ELSE description END,
+               version = version + 1
+             WHERE id = $1 AND org_id = $5",
+        )
+        .bind(&id)
+        .bind(&title)
+        .bind(description.is_some())
+        .bind(description.clone().flatten())
+        .bind(&p.org_id)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(ids) = &process_ids {
+            sqlx::query("DELETE FROM bitacora_processes WHERE bitacora_id = $1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO bitacora_processes (bitacora_id, process_id) SELECT $1, unnest($2::text[])",
+            )
+            .bind(&id)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        attachments::detach(&mut tx, Parent::Bitacora(&id), &remove).await?;
+        attachments::attach(&mut tx, &p, Parent::Bitacora(&id), &add).await?;
+        let after = snapshot(&mut tx, &id).await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "bitacora",
+                entity_id: &id,
+                action: "updated",
+                before: Some(before),
+                after: Some(after),
+                reason: note.as_deref(),
+            },
+        )
+        .await?;
+        let detail = load_detail(&mut tx, &p, &id).await?;
+        Ok(detail)
     }
-    attachments::detach(&mut tx, Parent::Bitacora(&id), &remove).await?;
-    attachments::attach(&mut tx, &p, Parent::Bitacora(&id), &add).await?;
-    let after = snapshot(&mut tx, &id).await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "bitacora",
-            entity_id: &id,
-            action: "updated",
-            before: Some(before),
-            after: Some(after),
-            reason: note.as_deref(),
-        },
-    )
-    .await?;
-    let detail = load_detail(&mut tx, &p, &id).await?;
-    tx.commit().await?;
+    .await;
+    let detail = finish_tx(tx, r).await?;
     Ok(Json(detail))
 }
 
@@ -733,44 +738,48 @@ async fn delete_bitacora(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let mut tx = state.pool.begin().await?;
-    let locked: Option<String> =
-        sqlx::query_scalar("SELECT id FROM bitacoras WHERE id = $1 AND org_id = $2 FOR UPDATE")
+    let r: AppResult<_> = async {
+        let locked: Option<String> =
+            sqlx::query_scalar("SELECT id FROM bitacoras WHERE id = $1 AND org_id = $2 FOR UPDATE")
+                .bind(&id)
+                .bind(&p.org_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            return Err(AppError::NotFound);
+        }
+        let res = load_resource(&mut tx, &p, &id).await?;
+        can(&p, Action::Delete, &res)?;
+        let before = snapshot(&mut tx, &id).await?;
+        let keys: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM files WHERE id IN (SELECT file_id FROM attachments WHERE bitacora_id = $1)
+             RETURNING storage_key",
+        )
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bitacoras WHERE id = $1 AND org_id = $2")
             .bind(&id)
             .bind(&p.org_id)
-            .fetch_optional(&mut *tx)
+            .execute(&mut *tx)
             .await?;
-    if locked.is_none() {
-        return Err(AppError::NotFound);
-    }
-    let res = load_resource(&mut tx, &p, &id).await?;
-    can(&p, Action::Delete, &res)?;
-    let before = snapshot(&mut tx, &id).await?;
-    let keys: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM files WHERE id IN (SELECT file_id FROM attachments WHERE bitacora_id = $1)
-         RETURNING storage_key",
-    )
-    .bind(&id)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM bitacoras WHERE id = $1 AND org_id = $2")
-        .bind(&id)
-        .bind(&p.org_id)
-        .execute(&mut *tx)
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "bitacora",
+                entity_id: &id,
+                action: "deleted",
+                before: Some(before),
+                after: None,
+                reason: None,
+            },
+        )
         .await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "bitacora",
-            entity_id: &id,
-            action: "deleted",
-            before: Some(before),
-            after: None,
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
+        Ok(keys)
+    }
+    .await;
+    let keys = finish_tx(tx, r).await?;
     for k in keys {
         fdom::remove_stored(&state.config.data_dir, &k).await;
     }

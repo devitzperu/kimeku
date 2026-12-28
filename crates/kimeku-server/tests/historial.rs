@@ -751,3 +751,78 @@ async fn area_restricted_process_hides_historial() {
         .await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn steps_of_unreadable_processes_are_hidden() {
+    let Some(ctx) = test_support::setup().await else {
+        return;
+    };
+    let member = ctx.user("EDITOR", None).await;
+    let outsider = ctx.user("EDITOR", None).await;
+    let a: String =
+        sqlx::query_scalar("INSERT INTO areas (org_id, name) VALUES ($1, 'Secreta') RETURNING id")
+            .bind(&ctx.org_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO area_members (area_id, user_id) VALUES ($1, $2)")
+        .bind(&a)
+        .bind(&member.id)
+        .execute(&ctx.state.pool)
+        .await
+        .unwrap();
+    let parent = process(&ctx, "Padre", None, 0, &[], &[]).await;
+    process(&ctx, "Paso público", Some(&parent), 0, &[], &[]).await;
+    process(&ctx, "Paso confidencial", Some(&parent), 1, &[&a], &[]).await;
+    let v = create(&ctx, &member, &parent).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let steps = v["steps"].as_array().unwrap().clone();
+    assert_eq!(steps.len(), 2);
+    let hidden_step = steps[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(steps[1]["processTitle"], "Paso confidencial");
+    let file = upload(&ctx, &member).await;
+    let (s, v) = ctx
+        .request(
+            "POST",
+            &format!("/api/historial/steps/{hidden_step}/attachments"),
+            Some(&member),
+            Some(json!({ "fileIds": [file] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Quien no ve el proceso del paso: título oculto y sin adjuntos.
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/historial/{id}"),
+            Some(&outsider),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["processTitle"], "Paso público");
+    assert_eq!(steps[1]["processTitle"], "(sin acceso)");
+    assert!(steps[1]["attachments"].as_array().unwrap().is_empty());
+    assert!(!v.to_string().contains("confidencial"), "{v}");
+    // Tampoco puede adjuntar a ese paso.
+    let file2 = upload(&ctx, &outsider).await;
+    let (s, _) = ctx
+        .request(
+            "POST",
+            &format!("/api/historial/steps/{hidden_step}/attachments"),
+            Some(&outsider),
+            Some(json!({ "fileIds": [file2] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Quien sí lo ve, lo ve completo.
+    let (_, v) = ctx
+        .request("GET", &format!("/api/historial/{id}"), Some(&member), None)
+        .await;
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["processTitle"], "Paso confidencial");
+    assert_eq!(steps[1]["attachments"].as_array().unwrap().len(), 1);
+}

@@ -14,6 +14,7 @@ use sqlx::Connection;
 use crate::AppState;
 use crate::activity::{self, Entry};
 use crate::domain::files as fdom;
+use crate::domain::flows::store::finish_tx;
 
 /// Clave del lock asesor de esta tarea ("KMKFGC").
 pub const LOCK_KEY: i64 = 0x4B4D_4B46_4743;
@@ -56,39 +57,43 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<Option<GcStats>> {
         // 1) Filas vencidas o huérfanas, por lotes.
         loop {
             let mut tx = conn.begin().await?;
-            let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-                "DELETE FROM files WHERE id IN (
-                   SELECT f.id FROM files f
-                   WHERE (f.status = 'pending' AND f.created_at < now() - interval '24 hours')
-                      OR (f.status = 'attached'
-                          AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.file_id = f.id)
-                          AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_file_id = f.id))
-                   LIMIT $1 FOR UPDATE SKIP LOCKED)
-                 RETURNING id, org_id, storage_key, status",
-            )
-            .bind(BATCH)
-            .fetch_all(&mut *tx)
-            .await?;
-            for (id, org_id, _, status) in &rows {
-                activity::record_system(
-                    &mut tx,
-                    org_id,
-                    Entry {
-                        entity_type: "file",
-                        entity_id: id,
-                        action: "deleted",
-                        before: Some(serde_json::json!({ "status": status })),
-                        after: None,
-                        reason: Some(if status == "pending" {
-                            "pendiente sin adjuntar por más de 24 h"
-                        } else {
-                            "su recurso padre fue eliminado"
-                        }),
-                    },
+            let r: anyhow::Result<_> = async {
+                let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+                    "DELETE FROM files WHERE id IN (
+                       SELECT f.id FROM files f
+                       WHERE (f.status = 'pending' AND f.created_at < now() - interval '24 hours')
+                          OR (f.status = 'attached'
+                              AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.file_id = f.id)
+                              AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_file_id = f.id))
+                       LIMIT $1 FOR UPDATE SKIP LOCKED)
+                     RETURNING id, org_id, storage_key, status",
                 )
+                .bind(BATCH)
+                .fetch_all(&mut *tx)
                 .await?;
+                for (id, org_id, _, status) in &rows {
+                    activity::record_system(
+                        &mut tx,
+                        org_id,
+                        Entry {
+                            entity_type: "file",
+                            entity_id: id,
+                            action: "deleted",
+                            before: Some(serde_json::json!({ "status": status })),
+                            after: None,
+                            reason: Some(if status == "pending" {
+                                "pendiente sin adjuntar por más de 24 h"
+                            } else {
+                                "su recurso padre fue eliminado"
+                            }),
+                        },
+                    )
+                    .await?;
+                }
+                Ok(rows)
             }
-            tx.commit().await?;
+            .await;
+            let rows = finish_tx(tx, r).await?;
             stats.rows_deleted += rows.len() as u64;
             for (_, _, key, _) in &rows {
                 if fdom::remove_stored(&data_dir, key).await {

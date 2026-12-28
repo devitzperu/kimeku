@@ -22,6 +22,7 @@ use crate::activity::{self, Entry};
 use crate::attachments::{self, AttachmentView, Parent};
 use crate::auth::Auth;
 use crate::domain::files::{self as fdom, ownership};
+use crate::domain::flows::store::finish_tx;
 use crate::domain::historial::timeline::{self, ActivityPage, TimelineQuery};
 use crate::domain::historial::ts;
 use crate::routes::bitacora::{
@@ -213,11 +214,17 @@ const SUMMARY_SELECT: &str = concat!(
      LEFT JOIN users u ON u.id = h.owner_id "
 );
 
+/// Título que se muestra en los pasos cuyo proceso no puede leer quien consulta.
+pub const HIDDEN_STEP_TITLE: &str = "(sin acceso)";
+
+/// Detalle del historial tal como lo ve `p`: los pasos cuyo proceso no puede leer se
+/// muestran con el título [`HIDDEN_STEP_TITLE`] y sin adjuntos.
 async fn load_detail(
     conn: &mut PgConnection,
-    org_id: &str,
+    p: &Principal,
     id: &str,
 ) -> AppResult<HistorialDetail> {
+    let org_id = p.org_id.as_str();
     let summary: HistorialSummary = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{SUMMARY_SELECT} WHERE h.id = $1 AND h.org_id = $2"
     )))
@@ -251,6 +258,13 @@ async fn load_detail(
     .fetch_all(&mut *conn)
     .await?;
     let step_ids: Vec<String> = steps.iter().map(|s| s.0.clone()).collect();
+    let step_processes: Vec<String> = steps.iter().map(|s| s.1.clone()).collect();
+    let infos = ownership::process_infos(conn, org_id, &step_processes).await?;
+    let readable = |pid: &str| {
+        infos
+            .get(pid)
+            .is_some_and(|i| can(p, Action::Read, &Resource::Process(i.clone())).is_ok())
+    };
     let comments: Vec<(String, StepComment)> = {
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
@@ -292,7 +306,15 @@ async fn load_detail(
     {
         let (mine, rest): (Vec<_>, Vec<_>) = comments.into_iter().partition(|(s, _)| *s == sid);
         comments = rest;
-        let atts = attachments::list(conn, Parent::HistorialStep(&sid)).await?;
+        let visible = readable(&process_id);
+        let (process_title, atts) = if visible {
+            (
+                process_title,
+                attachments::list(conn, Parent::HistorialStep(&sid)).await?,
+            )
+        } else {
+            (HIDDEN_STEP_TITLE.to_string(), Vec::new())
+        };
         out_steps.push(HistorialStep {
             id: sid,
             process_id,
@@ -532,7 +554,7 @@ async fn create_historial(
         None,
     )
     .await?;
-    let detail = load_detail(&mut tx, &p.org_id, &id).await?;
+    let detail = load_detail(&mut tx, &p, &id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(detail)))
 }
@@ -553,7 +575,7 @@ async fn get_historial(
 ) -> AppResult<Json<HistorialDetail>> {
     let mut conn = state.pool.acquire().await?;
     load_resource(&mut conn, &p, &id).await?;
-    Ok(Json(load_detail(&mut conn, &p.org_id, &id).await?))
+    Ok(Json(load_detail(&mut conn, &p, &id).await?))
 }
 
 /// Borra un historial (ADMIN) con sus pasos, comentarios y adjuntos.
@@ -571,39 +593,43 @@ async fn delete_historial(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let mut tx = state.pool.begin().await?;
-    let status = lock_historial(&mut tx, &p.org_id, &id).await?;
-    let res = load_resource(&mut tx, &p, &id).await?;
-    can(&p, Action::Delete, &res)?;
-    let (title, process_id): (String, String) =
-        sqlx::query_as("SELECT title, process_id FROM historiales WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let keys: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM files WHERE id IN (
-           SELECT a.file_id FROM attachments a JOIN historial_steps s ON s.id = a.historial_step_id
-           WHERE s.historial_id = $1)
-         RETURNING storage_key",
-    )
-    .bind(&id)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM historiales WHERE id = $1 AND org_id = $2")
+    let r: AppResult<_> = async {
+        let status = lock_historial(&mut tx, &p.org_id, &id).await?;
+        let res = load_resource(&mut tx, &p, &id).await?;
+        can(&p, Action::Delete, &res)?;
+        let (title, process_id): (String, String) =
+            sqlx::query_as("SELECT title, process_id FROM historiales WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let keys: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM files WHERE id IN (
+               SELECT a.file_id FROM attachments a JOIN historial_steps s ON s.id = a.historial_step_id
+               WHERE s.historial_id = $1)
+             RETURNING storage_key",
+        )
         .bind(&id)
-        .bind(&p.org_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-    record(
-        &mut tx,
-        &p,
-        &id,
-        "deleted",
-        Some(serde_json::json!({ "title": title, "processId": process_id, "status": status })),
-        None,
-        None,
-    )
-    .await?;
-    tx.commit().await?;
+        sqlx::query("DELETE FROM historiales WHERE id = $1 AND org_id = $2")
+            .bind(&id)
+            .bind(&p.org_id)
+            .execute(&mut *tx)
+            .await?;
+        record(
+            &mut tx,
+            &p,
+            &id,
+            "deleted",
+            Some(serde_json::json!({ "title": title, "processId": process_id, "status": status })),
+            None,
+            None,
+        )
+        .await?;
+        Ok(keys)
+    }
+    .await;
+    let keys = finish_tx(tx, r).await?;
     for k in keys {
         fdom::remove_stored(&state.config.data_dir, &k).await;
     }
@@ -620,36 +646,40 @@ async fn transition_historial(
     action: &str,
 ) -> AppResult<HistorialDetail> {
     let mut tx = state.pool.begin().await?;
-    let status = lock_historial(&mut tx, &p.org_id, id).await?;
-    let res = load_resource(&mut tx, p, id).await?;
-    can(p, Action::Execute, &res)?;
-    if !from.contains(&status.as_str()) {
-        return Err(AppError::bad_request(format!(
-            "no se puede pasar de {status} a {to}"
-        )));
+    let r: AppResult<_> = async {
+        let status = lock_historial(&mut tx, &p.org_id, id).await?;
+        let res = load_resource(&mut tx, p, id).await?;
+        can(p, Action::Execute, &res)?;
+        if !from.contains(&status.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "no se puede pasar de {status} a {to}"
+            )));
+        }
+        sqlx::query(
+            "UPDATE historiales SET status = $2,
+               started_at = CASE WHEN $2 = 'IN_PROGRESS' THEN COALESCE(started_at, now()) ELSE started_at END,
+               finished_at = CASE WHEN $2 IN ('COMPLETED','CANCELLED') THEN now() ELSE finished_at END
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+        record(
+            &mut tx,
+            p,
+            id,
+            action,
+            Some(serde_json::json!({ "status": status })),
+            Some(serde_json::json!({ "status": to })),
+            None,
+        )
+        .await?;
+        let detail = load_detail(&mut tx, p, id).await?;
+        Ok(detail)
     }
-    sqlx::query(
-        "UPDATE historiales SET status = $2,
-           started_at = CASE WHEN $2 = 'IN_PROGRESS' THEN COALESCE(started_at, now()) ELSE started_at END,
-           finished_at = CASE WHEN $2 IN ('COMPLETED','CANCELLED') THEN now() ELSE finished_at END
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(to)
-    .execute(&mut *tx)
-    .await?;
-    record(
-        &mut tx,
-        p,
-        id,
-        action,
-        Some(serde_json::json!({ "status": status })),
-        Some(serde_json::json!({ "status": to })),
-        None,
-    )
-    .await?;
-    let detail = load_detail(&mut tx, &p.org_id, id).await?;
-    tx.commit().await?;
+    .await;
+    let detail = finish_tx(tx, r).await?;
     Ok(detail)
 }
 
@@ -736,86 +766,58 @@ async fn transition_step(
 ) -> AppResult<HistorialDetail> {
     let notes = validate_text(body.notes.as_deref(), MAX_NOTES, "las notas")?;
     let mut tx = state.pool.begin().await?;
-    let hid = step_historial(&mut tx, &p.org_id, step_id).await?;
-    let h_status = lock_historial(&mut tx, &p.org_id, &hid).await?;
-    let res = load_resource(&mut tx, p, &hid).await?;
-    can(p, Action::Execute, &res)?;
-    if !matches!(h_status.as_str(), "PENDING" | "IN_PROGRESS") {
-        return Err(AppError::bad_request(format!(
-            "el historial está {h_status}: no se pueden cambiar sus pasos"
-        )));
-    }
-    let (step_status, process_id): (String, String) =
-        sqlx::query_as("SELECT status, process_id FROM historial_steps WHERE id = $1 FOR UPDATE")
-            .bind(step_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let (allowed_from, to, action): (&[&str], &str, &str) = match op {
-        StepOp::Start => (&["PENDING"], "IN_PROGRESS", "step_started"),
-        StepOp::Finish => (&["IN_PROGRESS"], "COMPLETED", "step_completed"),
-        StepOp::Skip => (&["PENDING", "IN_PROGRESS"], "SKIPPED", "step_skipped"),
-    };
-    if !allowed_from.contains(&step_status.as_str()) {
-        return Err(AppError::bad_request(format!(
-            "no se puede pasar el paso de {step_status} a {to}"
-        )));
-    }
-    sqlx::query(
-        "UPDATE historial_steps SET status = $2,
-           started_at = CASE WHEN $2 = 'IN_PROGRESS' THEN now() ELSE started_at END,
-           finished_at = CASE WHEN $2 IN ('COMPLETED','SKIPPED') THEN now() ELSE finished_at END,
-           notes = COALESCE($3, notes)
-         WHERE id = $1",
-    )
-    .bind(step_id)
-    .bind(to)
-    .bind(&notes)
-    .execute(&mut *tx)
-    .await?;
-    record(
-        &mut tx,
-        p,
-        &hid,
-        action,
-        Some(serde_json::json!({ "stepId": step_id, "processId": process_id, "status": step_status })),
-        Some(serde_json::json!({ "stepId": step_id, "processId": process_id, "status": to })),
-        notes.as_deref(),
-    )
-    .await?;
-
-    // Al iniciar el primer paso, el historial pasa a IN_PROGRESS.
-    if matches!(op, StepOp::Start) && h_status == "PENDING" {
+    let r: AppResult<_> = async {
+        let hid = step_historial(&mut tx, &p.org_id, step_id).await?;
+        let h_status = lock_historial(&mut tx, &p.org_id, &hid).await?;
+        let res = load_resource(&mut tx, p, &hid).await?;
+        can(p, Action::Execute, &res)?;
+        if !matches!(h_status.as_str(), "PENDING" | "IN_PROGRESS") {
+            return Err(AppError::bad_request(format!(
+                "el historial está {h_status}: no se pueden cambiar sus pasos"
+            )));
+        }
+        let (step_status, process_id): (String, String) =
+            sqlx::query_as("SELECT status, process_id FROM historial_steps WHERE id = $1 FOR UPDATE")
+                .bind(step_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let (allowed_from, to, action): (&[&str], &str, &str) = match op {
+            StepOp::Start => (&["PENDING"], "IN_PROGRESS", "step_started"),
+            StepOp::Finish => (&["IN_PROGRESS"], "COMPLETED", "step_completed"),
+            StepOp::Skip => (&["PENDING", "IN_PROGRESS"], "SKIPPED", "step_skipped"),
+        };
+        if !allowed_from.contains(&step_status.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "no se puede pasar el paso de {step_status} a {to}"
+            )));
+        }
         sqlx::query(
-            "UPDATE historiales SET status = 'IN_PROGRESS', started_at = COALESCE(started_at, now())
+            "UPDATE historial_steps SET status = $2,
+               started_at = CASE WHEN $2 = 'IN_PROGRESS' THEN now() ELSE started_at END,
+               finished_at = CASE WHEN $2 IN ('COMPLETED','SKIPPED') THEN now() ELSE finished_at END,
+               notes = COALESCE($3, notes)
              WHERE id = $1",
         )
-        .bind(&hid)
+        .bind(step_id)
+        .bind(to)
+        .bind(&notes)
         .execute(&mut *tx)
         .await?;
         record(
             &mut tx,
             p,
             &hid,
-            "started",
-            Some(serde_json::json!({ "status": "PENDING" })),
-            Some(serde_json::json!({ "status": "IN_PROGRESS" })),
-            Some("inicio del primer paso"),
+            action,
+            Some(serde_json::json!({ "stepId": step_id, "processId": process_id, "status": step_status })),
+            Some(serde_json::json!({ "stepId": step_id, "processId": process_id, "status": to })),
+            notes.as_deref(),
         )
         .await?;
-    }
-    // Todos los pasos COMPLETED/SKIPPED → historial COMPLETED.
-    if matches!(op, StepOp::Finish | StepOp::Skip) {
-        let open: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM historial_steps
-             WHERE historial_id = $1 AND status NOT IN ('COMPLETED','SKIPPED')",
-        )
-        .bind(&hid)
-        .fetch_one(&mut *tx)
-        .await?;
-        if open == 0 {
+
+        // Al iniciar el primer paso, el historial pasa a IN_PROGRESS.
+        if matches!(op, StepOp::Start) && h_status == "PENDING" {
             sqlx::query(
-                "UPDATE historiales SET status = 'COMPLETED', finished_at = now(),
-                   started_at = COALESCE(started_at, now())
+                "UPDATE historiales SET status = 'IN_PROGRESS', started_at = COALESCE(started_at, now())
                  WHERE id = $1",
             )
             .bind(&hid)
@@ -825,16 +827,48 @@ async fn transition_step(
                 &mut tx,
                 p,
                 &hid,
-                "completed",
-                Some(serde_json::json!({ "status": h_status })),
-                Some(serde_json::json!({ "status": "COMPLETED" })),
-                Some("todos los pasos terminados u omitidos"),
+                "started",
+                Some(serde_json::json!({ "status": "PENDING" })),
+                Some(serde_json::json!({ "status": "IN_PROGRESS" })),
+                Some("inicio del primer paso"),
             )
             .await?;
         }
+        // Todos los pasos COMPLETED/SKIPPED → historial COMPLETED.
+        if matches!(op, StepOp::Finish | StepOp::Skip) {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM historial_steps
+                 WHERE historial_id = $1 AND status NOT IN ('COMPLETED','SKIPPED')",
+            )
+            .bind(&hid)
+            .fetch_one(&mut *tx)
+            .await?;
+            if open == 0 {
+                sqlx::query(
+                    "UPDATE historiales SET status = 'COMPLETED', finished_at = now(),
+                       started_at = COALESCE(started_at, now())
+                     WHERE id = $1",
+                )
+                .bind(&hid)
+                .execute(&mut *tx)
+                .await?;
+                record(
+                    &mut tx,
+                    p,
+                    &hid,
+                    "completed",
+                    Some(serde_json::json!({ "status": h_status })),
+                    Some(serde_json::json!({ "status": "COMPLETED" })),
+                    Some("todos los pasos terminados u omitidos"),
+                )
+                .await?;
+            }
+        }
+        let detail = load_detail(&mut tx, p, &hid).await?;
+        Ok(detail)
     }
-    let detail = load_detail(&mut tx, &p.org_id, &hid).await?;
-    tx.commit().await?;
+    .await;
+    let detail = finish_tx(tx, r).await?;
     Ok(detail)
 }
 
@@ -981,6 +1015,18 @@ async fn attach_files(
     let hid = step_historial(&mut tx, &p.org_id, step_id.as_str()).await?;
     let res = load_resource(&mut tx, &p, &hid).await?;
     can(&p, Action::Comment, &res)?;
+    // Un paso cuyo proceso no puede leer se le muestra sin adjuntos: tampoco puede adjuntar.
+    let step_process: String =
+        sqlx::query_scalar("SELECT process_id FROM historial_steps WHERE id = $1")
+            .bind(&step_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let readable = ownership::process_info(&mut tx, &p.org_id, &step_process)
+        .await?
+        .is_some_and(|i| can(&p, Action::Read, &Resource::Process(i)).is_ok());
+    if !readable {
+        return Err(AppError::NotFound);
+    }
     attachments::attach(&mut tx, &p, Parent::HistorialStep(&step_id), &file_ids).await?;
     record(
         &mut tx,

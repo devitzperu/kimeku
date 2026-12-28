@@ -77,7 +77,7 @@ pub async fn run_once(
     let Some(claimed) = engine::claim(&state.pool, worker_id, opts.lease_secs).await? else {
         return Ok(None);
     };
-    let outcome = engine::run(&state.pool, opts, worker_id, &claimed).await?;
+    let outcome = engine::run(&state.pool, &state.keyring, opts, worker_id, &claimed).await?;
     Ok(Some((claimed.id, outcome)))
 }
 
