@@ -35,6 +35,7 @@ base64.workspace = true
 bcrypt.workspace = true
 cookie.workspace = true
 hex.workspace = true
+zeroize.workspace = true
 infer.workspace = true
 rrule.workspace = true
 web-push.workspace = true

@@ -70,6 +70,10 @@ pub struct Config {
     pub gitlab_client_id: Option<String>,
     pub gitlab_client_secret: Option<String>,
     pub gitlab_base_url: Option<String>,
+    /// Base web/OAuth de GitHub (por defecto `https://github.com`; GitHub Enterprise o tests).
+    pub github_base_url: Option<String>,
+    /// Base de la API de GitHub (por defecto `https://api.github.com`).
+    pub github_api_url: Option<String>,
 
     /// Desactiva el planificador interno (alarmas, limpieza, cola de flows).
     pub disable_scheduler: bool,
@@ -106,6 +110,8 @@ impl Default for Config {
             gitlab_client_id: None,
             gitlab_client_secret: None,
             gitlab_base_url: None,
+            github_base_url: None,
+            github_api_url: None,
             disable_scheduler: false,
             log_format: "pretty".into(),
         }

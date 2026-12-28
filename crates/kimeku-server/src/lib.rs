@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod attachments;
 pub mod auth;
+pub mod domain;
 pub mod error;
 pub mod jobs;
 pub mod openapi;
