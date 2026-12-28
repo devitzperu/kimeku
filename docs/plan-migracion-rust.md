@@ -1,6 +1,7 @@
-# Plan para avanzar: Kimeku v1 en Rust
+# Plan para avanzar: Kimeku en Rust (0.2.0)
 
 > Complementa a [`migracion-rust.md`](./migracion-rust.md) (diagnóstico y riesgos de la v0.1.3). Fecha: 28-12-2026.
+> La siguiente versión es la **0.2.0**: donde este plan dice "1.0" o "v1" refiriéndose a la versión en Rust, léase "0.2". Estado de las fases en la sección 5.
 > Las versiones de la sección 2 se consultaron ese día en crates.io, npm y static.rust-lang.org.
 
 ---
@@ -59,7 +60,7 @@ Decisiones que conviene cerrar **antes de escribir código**, con mi recomendaci
 |---|---|---|---|
 | D1 | ~~¿Por qué nace Kimeku?~~ | — | ✅ **Decidido**: ver sección 0 |
 | D2 | ~~¿Qué papel tiene la IA?~~ | — | ✅ **Decidido**: agentes guía después de la 1.0; la 1.0 deja preparados los datos y la API (sección 0) |
-| D3 | ¿Qué funciones son Enterprise (`.ee`)? | SSO (OIDC/SAML), auditoría, multi-organización, IA, almacenamiento S3, retención | Definir la lista ya: cambia la estructura de carpetas y la licencia |
+| D3 | ¿Qué funciones son Enterprise (`.ee`)? | SSO (OIDC/SAML), auditoría, multi-organización, IA, almacenamiento S3, retención | **Pendiente**. Candidatas (28-12-2026): agentes guía/IA y trazabilidad de la ejecución de procesos |
 | D4 | ¿Una organización por instalación o multi-tenant (SaaS)? | Single / multi | Single en v1.0, pero con `org_id` en todas las tablas desde el día 1 |
 | D5 | Alcance de la v1.0 | Paridad con v0.1.3 / paridad + motor de flows / + funciones nuevas | **Paridad + trazabilidad completa (sección 0) + modelo de pertenencia + motor de flows básico**. Agentes guía y lo demás, v1.1+ |
 | D6 | Funciones nuevas deseadas | — | Listarlas y priorizarlas (MoSCoW) antes de la fase 2 |
@@ -70,27 +71,27 @@ Decisiones que conviene cerrar **antes de escribir código**, con mi recomendaci
 | T1 | Sesiones | Cookie con sesión en BD / JWT | Cookie `HttpOnly` + tabla `sessions` (se puede revocar, simple) |
 | T2 | Proveedores de login | Credenciales, GitHub, GitLab, OIDC genérico | Credenciales + GitHub/GitLab en v1.0; OIDC genérico (Google, Microsoft, Keycloak) como `.ee` |
 | T3 | Registro de usuarios | Abierto / por invitación / configurable | Por invitación por defecto; abierto solo con `KIMEKU_OPEN_SIGNUP=true` |
-| T4 | Almacenamiento de archivos | Disco local / S3-compatible | Disco local en v1.0 detrás de `object_store` (S3/R2 sin reescribir) |
+| T4 | Almacenamiento de archivos | Disco local / S3-compatible | Disco local en v1.0 detrás de `object_store` (S3/R2 sin reescribir). *Estado: disco local (`data_dir`), sin `object_store` todavía* |
 | T5 | Búsqueda | Tantivy embebido / `pg_trgm` / Postgres FTS | Postgres FTS + `pg_trgm` (cero estado en memoria, escala a varias instancias). Tantivy solo si falta calidad |
-| T6 | Cola y tareas (alarmas, flows, limpieza) | `apalis` sobre Postgres / cola propia con `SKIP LOCKED` | `apalis` con backend Postgres; si se queda corto, cola propia |
+| T6 | Cola y tareas (alarmas, flows, limpieza) | `apalis` sobre Postgres / cola propia con `SKIP LOCKED` | `apalis` con backend Postgres; si se queda corto, cola propia. *Estado: se implementó una cola propia con `SKIP LOCKED` y advisory locks* |
 | T7 | Tiempo real (portal) | SSE + `LISTEN/NOTIFY` / WebSockets | SSE + `LISTEN/NOTIFY` (igual que hoy para el front, pero multi-instancia) |
 | T8 | Hash de contraseñas | Seguir con bcrypt / Argon2id | Argon2id para hashes nuevos; verificar bcrypt de la v0 y rehacer el hash al iniciar sesión |
 | T9 | Hash de API keys | bcrypt (hoy) / SHA-256 | SHA-256: el token tiene alta entropía; bcrypt es lento sin aportar nada |
 | T10 | Configuración | Solo `.env` / `kimeku.toml` + secretos aparte | `kimeku.toml` (no secreto) + `.env`/`secrets.env` con permisos `0600`; variables de entorno siempre ganan |
-| T11 | Compatibilidad de la API `/api/v1` | Mantener / romper y publicar `/api/v2` | Mantener `/api/v1` (mismas rutas y formas) y añadir lo nuevo; las integraciones existentes siguen funcionando |
+| T11 | Compatibilidad de la API `/api/v1` | Mantener / romper y publicar `/api/v2` | Mantener `/api/v1` (mismas rutas y formas) y añadir lo nuevo; las integraciones existentes siguen funcionando. *Estado: la 0.2 expone sus rutas bajo `/api/*` y no tiene capa `/api/v1`: **pendiente de decidir*** |
 | T12 | Migración de datos desde v0.x | En la misma BD / exportar e importar | En la misma BD: la primera migración SQL parte del schema Prisma y lo transforma. `kimeku migrate-from-v0` con respaldo previo obligatorio |
-| T13 | PostgreSQL mínimo | 14 (hoy) / 15 / 16 | Mínimo 15 (por `MERGE` y `NULLS NOT DISTINCT`), probado en 18. Confirmar la última mayor publicada antes del release |
+| T13 | PostgreSQL mínimo | 14 (hoy) / 15 / 16 / 18 | ✅ **Decidido**: mínimo 18 (el esquema usa `uuidv7()` nativo), recomendado 19; extensiones `citext`, `pg_trgm`, `unaccent` en su última versión |
 | T14 | Idiomas de la interfaz | Solo español / es + en | Preparar i18n desde el inicio (las cadenas hoy están en español dentro del código) |
 
 ### Distribución y operación
 | # | Decisión | Opciones | Recomendación |
 |---|---|---|---|
-| O1 | Cómo se instala | Binario de GitHub Releases / Docker / npm / script `curl \| sh` / Homebrew / Scoop | Binario + imagen Docker. **Mantener el paquete npm como envoltorio** que descarga el binario (como esbuild o Biome), para no romper `npm i -g @devitzperu/kimeku` |
-| O2 | Plataformas | Linux x64/arm64, macOS arm64/x64, Windows x64 | Las cinco; Linux con `musl` (binario estático) |
-| O3 | Versionado | Seguir 0.x / saltar a 1.0.0 | La versión en Rust es **1.0.0**; la 0.1.x queda en rama `legacy` con parches de seguridad por un tiempo definido |
+| O1 | Cómo se instala | Binario de GitHub Releases / Docker / npm / script `curl \| sh` / Homebrew / Scoop | ✅ **Decidido**: binario nativo distribuido por npm (`npm install -g @devitzperu/kimeku`, al estilo n8n). Imagen de contenedor más adelante |
+| O2 | Plataformas | Linux x64/arm64, macOS arm64/x64, Windows x64 | ✅ **Decidido**: solo Linux por ahora (Ubuntu como principal) |
+| O3 | Versionado | Seguir 0.x / saltar a 1.0.0 | ✅ **Decidido**: la versión en Rust es la **0.2.0**; la 0.1.x sigue en la rama `main` hasta publicarla |
 | O4 | Telemetría | Ninguna / opcional anónima | Ninguna por defecto |
 | O5 | Observabilidad | Logs / métricas / trazas | Logs JSON con `tracing`, `/healthz` y `/readyz`, métricas Prometheus opcionales |
-| O6 | CI/CD | GitHub Actions | Tests, `clippy`, `cargo audit`/`cargo deny`, build multiplataforma y release firmado (checksums + firma) |
+| O6 | CI/CD | GitHub Actions | Tests, `clippy`, `cargo audit`/`cargo deny`, build para Linux (x64/arm64) y release firmado (checksums + firma) |
 
 ---
 
@@ -155,29 +156,24 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 | Tests | `vitest` · `@playwright/test` | 5.1.2 · 1.66.1 |
 
 ### 2.4 Infraestructura
-- **PostgreSQL:** mínimo 15, recomendado 18 (confirmar la última mayor publicada antes del release).
-- **Docker:** imagen `distroless` o `scratch` con el binario `musl`.
-- **CI:** GitHub Actions con `cargo-deny`, `cargo-audit`, `clippy -D warnings` y build multiplataforma (`cross` o `cargo-zigbuild`).
+- **PostgreSQL:** mínimo 18, recomendado 19.
+- **Sistema:** solo Linux (Ubuntu como principal).
+- **Distribución:** binario nativo por npm. Imagen de contenedor más adelante (por decidir la herramienta).
+- **CI:** GitHub Actions con `cargo-deny`, `cargo-audit`, `clippy -D warnings` y build para Linux x64/arm64.
 
 ---
 
-## 3. Actualización final del README
-El borrador para la v1 está en [`README-v1-borrador.md`](./README-v1-borrador.md). Se reemplazará el `README.md` raíz **al publicar la 1.0.0**, no antes: hasta entonces el README actual sigue describiendo la versión en npm.
-
-Lo que cambia respecto al actual:
-- Abre con **por qué existe Kimeku** (ya redactado a partir de la sección 0).
-- Instalación por binario, Docker y npm (envoltorio).
-- Inicio rápido con los helpers del CLI (`kimeku setup`, `kimeku db create`, `kimeku secrets`).
-- Tabla de variables de configuración y referencia completa del CLI.
-- Sección "Migrar desde 0.x".
-- Seguridad: modelo de permisos, rotación de secretos y cómo reportar vulnerabilidades (`SECURITY.md`).
-- Se quitan las referencias a Next.js, Prisma y pnpm.
+## 3. README
+✅ El [`README.md`](../README.md) raíz de esta rama ya describe la 0.2.0 (con un aviso de que la última versión publicada en npm es la 0.1.3, en `main`). Abre con por qué existe Kimeku, e incluye requisitos, inicio rápido, configuración, referencia del CLI, seguridad ([`seguridad.md`](./seguridad.md)), actualización desde la v0.1 y hoja de ruta. Se quitaron las referencias a Next.js, Prisma y pnpm.
 
 ---
 
 ## 4. Helpers del CLI
 
 Sí, es posible y es una de las grandes ventajas del binario único: el mismo ejecutable que sirve la app trae las herramientas de administración. Propuesta de comandos:
+
+> **Estado (28-12-2026).** Implementados: `setup`, `init`, `doctor`, `start`, `config`, `completions`, `db create|check|migrate|status|backup|restore`, `secrets generate|list|rotate|reencrypt`, `apikey create|list|revoke`, `user create|reset-password|set-role|list`, `vapid generate` y `service install|uninstall|status|restart` (solo systemd). La referencia exacta está en el README y en `kimeku <comando> --help`.
+> En desarrollo: `migrate-from-v0`. No implementados (por ahora): `db local`, `webhooks rotate`, `upgrade` (se actualiza con npm), `files gc` y `search reindex` (la limpieza de archivos es una tarea programada y la búsqueda usa índices de PostgreSQL, sin reindexar). `config show` quedó como `kimeku config`.
 
 ### 4.1 Puesta en marcha
 | Comando | Qué hace |
@@ -206,20 +202,21 @@ Sí, es posible y es una de las grandes ventajas del binario único: el mismo ej
 **Cómo debe rotar cada secreto** (no todos se pueden cambiar sin más):
 | Secreto | Efecto de cambiarlo | Rotación propuesta |
 |---|---|---|
-| Clave de sesiones (`AUTH_SECRET`) | Cierra la sesión de todo el mundo | **Llavero**: la clave nueva firma y la anterior solo verifica durante un periodo de gracia (p. ej. 7 días). Con `--force` se invalida todo al instante (útil si se filtró) |
-| Clave de cifrado (`INTEGRATIONS_ENCRYPTION_KEY`) | Los tokens OAuth y secretos de webhooks quedarían ilegibles | Cada valor cifrado lleva el id de la clave (`enc:v2:<kid>:…`). Rotar agrega una clave nueva y `kimeku secrets reencrypt` recifra todo en segundo plano; la anterior se borra al terminar |
-| Secretos de webhooks Git | Los webhooks dejan de validar | `kimeku webhooks rotate [--binding <id>]`: genera el secreto nuevo y lo actualiza en GitHub/GitLab vía API |
-| VAPID (push) | Las suscripciones push existentes dejan de funcionar | `kimeku vapid generate` (reemplaza `npx web-push generate-vapid-keys`). Avisar de que los usuarios tendrán que volver a aceptar las notificaciones |
+| Clave de sesiones (`KIMEKU_SESSION_KEYS`; en la v0, `AUTH_SECRET`) | Cierra la sesión de todo el mundo | ✅ **Llavero**: la clave nueva firma y las anteriores siguen verificando (se conservan como máximo 3). Con `--force` se invalida todo al instante (útil si se filtró) |
+| Clave de cifrado (`KIMEKU_ENCRYPTION_KEYS`; en la v0, `INTEGRATIONS_ENCRYPTION_KEY`) | Los tokens OAuth y secretos de webhooks quedarían ilegibles | ✅ Cada valor cifrado lleva el id de la clave (`enc:v2:<kid>:…`). Rotar agrega una clave nueva; tras reiniciar, `kimeku secrets reencrypt` recifra todo en una transacción y retira las claves anteriores |
+| Contraseña de la BD (`KIMEKU_DB_PASSWORD`) | El servidor deja de conectar si no se actualiza a la vez | ✅ `kimeku secrets rotate database`: genera una nueva, la aplica con `ALTER ROLE` y la guarda |
+| Secretos de webhooks Git | Los webhooks dejan de validar | *No implementado todavía.* Propuesta: `kimeku webhooks rotate [--binding <id>]`: genera el secreto nuevo y lo actualiza en GitHub/GitLab vía API |
+| VAPID (push) | Las suscripciones push existentes dejan de funcionar | ✅ `kimeku vapid generate [--force]` (reemplaza `npx web-push generate-vapid-keys`). Avisar de que los usuarios tendrán que volver a aceptar las notificaciones |
 | `CRON_SECRET` | — | **Desaparece**: el planificador corre dentro del proceso y no necesita llamar a un endpoint HTTP |
 
-**`--restart`:** si Kimeku está instalado como servicio (`kimeku service install`), reinicia con `systemctl` / `launchctl` / el servicio de Windows. Mejor aún, el servidor puede **recargar los secretos con `SIGHUP`** sin cortar conexiones; `--restart` haría eso por defecto y el reinicio completo quedaría como respaldo.
+**`--restart`:** si Kimeku está instalado como servicio (`kimeku service install`), reinicia con `systemctl`. (Idea pendiente: recargar los secretos con `SIGHUP` sin cortar conexiones.)
 
 ### 4.4 ¿Un secreto para usar la API?
 **No recomiendo usar un secreto global (como `AUTH_SECRET`) para la API.** Si se filtra, da acceso total, no se sabe quién lo usó y rotarlo rompe todas las integraciones a la vez. Lo correcto son **API keys por usuario o por integración**, que el CLI también puede crear:
 
 | Comando | Qué hace |
 |---|---|
-| `kimeku apikey create --user <email> --name "CI deploy" --scopes read:processes,write:bitacora [--expires 90d]` | Crea la clave y la **muestra una sola vez**: `kmk_live_<prefijo>_<secreto>` (secreto de 64 bytes). En la BD solo se guarda su SHA-256 |
+| `kimeku apikey create --user <email> --name "CI deploy" --scopes read:processes,write:bitacora [--expires 90d]` | Crea la clave y la **muestra una sola vez**: `kmk_<8 hex>_<128 hex>` (secreto de 64 bytes). En la BD solo se guarda su SHA-256 |
 | `kimeku apikey list [--user]` / `apikey revoke <prefijo>` | Listar (sin mostrar secretos) y revocar |
 | `kimeku apikey create --service <nombre>` | Clave de una **cuenta de servicio** (usuario técnico sin login), para integraciones que no deben depender de una persona |
 
@@ -227,7 +224,7 @@ Sí, es posible y es una de las grandes ventajas del binario único: el mismo ej
 | Comando | Qué hace |
 |---|---|
 | `kimeku user create --admin` / `user reset-password <email>` / `user set-role <email> <rol>` | Primer admin sin registro abierto; recuperar acceso si se pierde la contraseña |
-| `kimeku service install\|uninstall\|status` | Instala Kimeku como servicio del sistema (systemd, launchd, Windows) |
+| `kimeku service install\|uninstall\|status\|restart` | Instala Kimeku como servicio systemd (solo Linux) |
 | `kimeku upgrade` | Descarga la última versión desde GitHub Releases, verifica la firma, hace respaldo de la BD y aplica migraciones |
 | `kimeku config show` | Configuración efectiva, con los secretos ocultos |
 | `kimeku files gc` / `search reindex` | Borrar archivos huérfanos; reconstruir el índice de búsqueda |
@@ -241,34 +238,50 @@ Todos los comandos que tocan secretos escriben con permisos `0600`, nunca imprim
 
 Cada fase termina con un criterio de salida verificable. No incluyo fechas: dependen del equipo disponible.
 
+**Estado al 28-12-2026** (verificado en el código de la rama `claude/inspiring-faraday-gpahpe`):
+
+| Fase | Estado |
+|---|---|
+| 0 — Decisiones | ✅ Decisiones de producto y distribución tomadas (sección 1). No se publicó un parche v0.1.4 ni hay suite de contrato contra la v0: los riesgos de la v0.1.3 se corrigen en la 0.2 |
+| 1 — Esqueleto | ✅ Workspace Cargo (`kimeku-core`, `kimeku-authz`, `kimeku-server`, `kimeku-cli`), migraciones SQL, configuración, `/api/healthz` y `/api/readyz`, CLI completo (ver sección 4) |
+| 2 — Identidad y permisos | ✅ Usuarios, sesiones con CSRF, invitaciones, API keys con scopes, `kimeku-authz` con tests de matriz. OAuth de GitHub/GitLab solo para vincular repositorios (sin login OAuth en la 0.2) |
+| 3 — Paridad funcional | ✅ Backend: procesos (versiones, diff, restauración, mover/reordenar), bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes, tags, portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git, archivos y `activity_log`. 🔄 Frontend React en curso. 🔄 `kimeku migrate-from-v0` en desarrollo |
+| 4 — Motor de flows | ✅ Versiones de flows, motor con cola en PostgreSQL (`SKIP LOCKED`), nodos `human_task`, `http_request` con protección SSRF, webhook seguro |
+| Revisión de seguridad | ✅ Hecha el 28-12-2026 y corregida (ver [`seguridad.md`](./seguridad.md)) |
+| 5 — Publicación | 🔄 Paquete npm con el binario nativo en desarrollo; README actualizado; imagen de contenedor pendiente |
+
+Plan original de cada fase:
+
 **Fase 0 — Decisiones y red de seguridad (sobre la v0)**
 - Cerrar las decisiones de la sección 1 (por lo menos D3–D5, T1–T4, T11–T12, O1, O3).
 - Parche **v0.1.4** con los dos riesgos explotables hoy: SVG servido en línea y adjuntos con ruta libre (además de `requireRole` en `addStepComment`/`attachToStep`).
 - Tests de contrato de `/api/v1` contra la v0, usando la spec OpenAPI.
-- ✅ Salida: decisiones escritas en este documento; v0.1.4 publicada; suite de contrato pasando en la v0.
+- Salida: decisiones escritas en este documento; v0.1.4 publicada; suite de contrato pasando en la v0.
 
 **Fase 1 — Esqueleto**
 - Workspace Cargo (`kimeku-server`, `kimeku-cli`, `kimeku-core`, `kimeku-authz`), CI, migración SQL inicial desde el schema Prisma, configuración, logs, `/healthz`.
 - CLI: `init`, `setup`, `doctor`, `db *`, `secrets *`, `start`.
 - Front: proyecto Vite + Bun con el design system de shadcn migrado y el cliente generado desde OpenAPI.
-- ✅ Salida: `kimeku setup && kimeku start` levanta una app vacía con login, en las 5 plataformas.
+- Salida: `kimeku setup && kimeku start` levanta una app vacía con login, en Linux.
 
 **Fase 2 — Identidad y permisos**
 - Usuarios, sesiones, OAuth GitHub/GitLab, invitaciones, API keys, módulo `authz` con su matriz de tests, tabla `files`.
-- ✅ Salida: matriz de permisos 100 % cubierta por tests; login con usuarios de la v0 (hashes bcrypt) funcionando.
+- Salida: matriz de permisos 100 % cubierta por tests; login con usuarios de la v0 (hashes bcrypt) funcionando.
 
 **Fase 3 — Paridad funcional**
 - Procesos y versiones, bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes y portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git.
 - Trazabilidad: `activity_log`, `flow_versions`, registro de cambios de jerarquía y orden, diff y restauración de versiones.
-- ✅ Salida: la suite de contrato de la fase 0 pasa contra la v1; `kimeku migrate-from-v0` probado con una copia real de datos; cualquier cambio a un proceso o flow (contenido, jerarquía u orden) aparece en su línea de tiempo con autor y fecha.
+- Salida: la suite de contrato de la fase 0 pasa contra la v1; `kimeku migrate-from-v0` probado con una copia real de datos; cualquier cambio a un proceso o flow (contenido, jerarquía u orden) aparece en su línea de tiempo con autor y fecha.
 
 **Fase 4 — Motor de flows y novedades**
 - Ejecución de flows con la cola, nodos humanos (`WAITING_INPUT`), reintentos; funciones nuevas priorizadas en D6.
-- ✅ Salida: un flow disparado por webhook se ejecuta de punta a punta con sus registros por nodo.
+- Salida: un flow disparado por webhook se ejecuta de punta a punta con sus registros por nodo.
 
 **Fase 5 — Publicación**
-- Binarios firmados, imagen Docker, envoltorio npm, `kimeku upgrade`, README final, `SECURITY.md`, guía de migración desde 0.x.
-- ✅ Salida: **v1.0.0** publicada; instalación limpia y migración desde 0.1.x probadas en Linux, macOS y Windows.
+- Binario firmado distribuido por npm, README final, política de seguridad, guía de migración desde 0.x. Imagen de contenedor más adelante.
+- Salida: **v0.2.0** publicada; instalación limpia y migración desde 0.1.x probadas en Linux (Ubuntu).
+
+**Después de la 0.2:** estabilización hasta la 1.0.
 
 **Después de la 1.0 — Agentes guía (v1.x)**
 - Agentes que acompañan en actividades y flujos usando los pasos estructurados, el `activity_log` y la API con los permisos de la persona.

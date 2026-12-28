@@ -2,7 +2,9 @@
 
 > Revisión del repositorio en la versión **v0.1.3** (17-12-2026). Documento de trabajo: verificar contra el código antes de actuar, puede haber cambiado.
 
-> Plan de trabajo: [`plan-migracion-rust.md`](./plan-migracion-rust.md) · Borrador del README v1: [`README-v1-borrador.md`](./README-v1-borrador.md)
+> Plan de trabajo: [`plan-migracion-rust.md`](./plan-migracion-rust.md) · README de la 0.2: [`README.md`](../README.md) · Seguridad: [`seguridad.md`](./seguridad.md)
+
+> **Estado (28-12-2026).** La versión en Rust es la **0.2.0** (no la 1.0), solo para Linux, distribuida como binario por npm y con PostgreSQL 18+ (recomendado 19). Ya están implementados el backend (`crates/`: procesos, bitácora, historial, todos, portal, búsqueda, flows con motor de ejecución, integración Git, archivos, `activity_log`), el CLI de administración y las migraciones SQL (`migrations/`), y se hizo una revisión de seguridad con sus correcciones. En curso: el frontend React (`web/`), `kimeku migrate-from-v0` y el paquete npm. Los riesgos de la sección 3 están corregidos en la 0.2 (ver [`seguridad.md`](./seguridad.md)). Este documento describe la v0.1.3 y no se actualiza.
 
 ## 1. Estado actual
 
