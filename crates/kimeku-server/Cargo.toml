@@ -39,6 +39,7 @@ infer.workspace = true
 rrule.workspace = true
 web-push.workspace = true
 rust-embed.workspace = true
+similar.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 anyhow.workspace = true

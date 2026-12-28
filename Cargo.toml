@@ -69,6 +69,7 @@ anyhow = "1.0.105"
 rrule = "0.14.0"
 web-push = "0.11.0"
 rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+similar = "3.3.0"
 
 # Tests
 tempfile = "3.27.0"
