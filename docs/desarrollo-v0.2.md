@@ -47,7 +47,7 @@ web/                       frontend React + Vite (Bun); `web/dist` se embebe en 
 - JSON en `camelCase` (`#[serde(rename_all = "camelCase")]`).
 - Listas paginadas con `?limit=&cursor=` cuando puedan crecer (por defecto 50, máximo 200).
 - Fechas en RFC 3339 (UTC).
-- Códigos: 200/201/204; 400 validación; 401 sin sesión; 403 sin permiso o CSRF inválido; 404 no existe o no visible; 409 conflicto.
+- Códigos: 200/201/204; 400 validación; 401 sin sesión; 403 sin permiso (`forbidden`) o CSRF inválido (`csrf_invalid`); 404 no existe o no visible; 409 conflicto.
 - Peticiones con cookie que modifican datos exigen `X-CSRF-Token` (lo devuelve `GET /api/auth/me`).
 
 ## Tests

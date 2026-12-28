@@ -178,7 +178,9 @@ Para reportar una vulnerabilidad usa los avisos de seguridad (*Security advisori
 
 ## Actualizar desde la v0.1.x
 
-La v0.2 reemplaza la app Next.js/Prisma por el binario en Rust, con un esquema SQL nuevo. La ruta de migración es `kimeku migrate-from-v0` (**en desarrollo**: todavía no está en el CLI): copia los datos de la base Prisma de la v0.1 al esquema nuevo, conserva los ids, permite que los usuarios sigan entrando con su contraseña (hashes bcrypt) y mantiene funcionando las API keys `dia_` existentes. Para leer los tokens cifrados de la v0.1 se usa `KIMEKU_LEGACY_ENCRYPTION_KEY`.
+La v0.2 reemplaza la app Next.js/Prisma por el binario en Rust, con un esquema SQL nuevo. La ruta de migración es `kimeku migrate-from-v0 --from <url-de-la-base-v0> [--uploads-dir <carpeta-uploads-v0>] [--dry-run]`: copia los datos de la base Prisma de la v0.1 al esquema nuevo, conserva los ids, permite que los usuarios sigan entrando con su contraseña (hashes bcrypt) y mantiene funcionando las API keys `dia_` existentes. Para leer los tokens cifrados de la v0.1 se usa `KIMEKU_LEGACY_ENCRYPTION_KEY` y luego `kimeku secrets reencrypt`.
+
+La base de destino debe estar recién creada con `kimeku setup` (solo la organización y los usuarios del setup; si un email coincide, se fusiona con esa cuenta). Lee la base v0 en modo solo lectura y escribe todo en una única transacción; `--dry-run` muestra el informe sin guardar nada. Los flows con nodos que no se pueden traducir se importan desactivados, y las ejecuciones v0 pendientes quedan canceladas. Las integraciones que llamaban a `/api/v1/...` deben actualizarse a las rutas nuevas bajo `/api/...`.
 
 Antes de migrar, respalda la base de la v0.1. Las rutas de la API cambian de `/api/v1/*` a `/api/*`: revisa tus integraciones con la nueva especificación OpenAPI.
 
@@ -192,7 +194,7 @@ Antes de migrar, respalda la base de la v0.1. Las rutas de la API cambian de `/a
 
 - Funciones Enterprise (`.ee`): candidatas, los agentes guía/IA y la trazabilidad de ejecución de procesos. Lista final por definir.
 - Imagen de contenedor (Docker u otra herramienta): por decidir.
-- `kimeku migrate-from-v0` y el paquete npm con el binario nativo: en desarrollo.
+- Publicar el paquete npm de la 0.2.0 (el empaquetado y los flujos de release ya están en `npm/` y `.github/workflows/`).
 
 ## Desarrollo
 
