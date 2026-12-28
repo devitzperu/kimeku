@@ -2,6 +2,8 @@
 
 > Revisión del repositorio en la versión **v0.1.3** (17-12-2026). Documento de trabajo: verificar contra el código antes de actuar, puede haber cambiado.
 
+> Plan de trabajo: [`plan-migracion-rust.md`](./plan-migracion-rust.md) · Borrador del README v1: [`README-v1-borrador.md`](./README-v1-borrador.md)
+
 ## 1. Estado actual
 
 - Publicado en npm como `@devitzperu/kimeku` (v0.1.3), con CLI `kimeku init | doctor | start | help`.
