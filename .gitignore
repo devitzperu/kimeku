@@ -84,3 +84,7 @@ secrets.env.bak-*
 kimeku.toml
 /.kimeku/
 /data/
+
+# Las migraciones SQL de la v0.2 sí se versionan
+!/migrations/
+!/migrations/*.sql
