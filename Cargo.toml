@@ -49,6 +49,7 @@ hmac = "0.13.0"
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 rand = "0.10.5"
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
 base64 = "0.23.1"
 cookie = "0.18.4"
 hex = "0.4.3"
@@ -64,6 +65,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 thiserror = "2.0.24"
 anyhow = "1.0.105"
+nix = { version = "0.32.0", features = ["user", "fs"] }
 
 # Dominio
 rrule = "0.14.0"

@@ -57,3 +57,16 @@ pub fn docs_router(mut openapi: utoipa::openapi::OpenApi) -> Router<AppState> {
             ),
         ))
 }
+
+/// Especificación OpenAPI completa (rutas con prefijo `/api`), sin base de datos.
+/// La usa `kimeku openapi` para que el frontend genere su cliente.
+pub fn spec() -> utoipa::openapi::OpenApi {
+    let (_, mut openapi) = crate::routes::api_router().split_for_parts();
+    openapi.info.version = env!("CARGO_PKG_VERSION").to_string();
+    let mut paths = utoipa::openapi::path::Paths::new();
+    for (p, item) in std::mem::take(&mut openapi.paths.paths) {
+        paths.paths.insert(format!("/api{p}"), item);
+    }
+    openapi.paths = paths;
+    openapi
+}
