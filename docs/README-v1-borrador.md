@@ -10,18 +10,23 @@ Las marcas [POR DEFINIR] dependen de las decisiones de docs/plan-migracion-rust.
 [![npm version](https://img.shields.io/npm/v/@devitzperu/kimeku.svg)](https://www.npmjs.com/package/@devitzperu/kimeku)
 [![license](https://img.shields.io/badge/license-Sustainable%20Use-blue.svg)](./LICENSE)
 
-**La memoria operativa de tu organización, documentada, versionada y en movimiento.**
+**Las actividades de tu empresa, con su orden, su jerarquía y la historia de cada cambio.**
 
-[POR DEFINIR — D1: 3 a 5 líneas sobre por qué nace Kimeku. Por ejemplo: qué problema tenía el equipo de Devitz (procesos que vivían en la cabeza de pocas personas, documentación que se desactualizaba frente al código, clientes sin visibilidad del avance…) y cómo Kimeku lo resuelve.]
+Kimeku nace para gestionar las actividades del día a día y de los proyectos de una empresa sin perder el hilo de cómo se organiza: qué se hace, en qué orden, dentro de qué proceso y cómo ha cambiado todo eso con el tiempo.
+
+Centraliza en un solo lugar la documentación del paso a paso de cada proceso y flujo, y guarda la trazabilidad de cada cambio. Así es más fácil compartir ideas dentro del equipo, y el conocimiento deja de depender de pocas personas. Además, sigue el código vinculado en tus repositorios para que la documentación no se aleje de lo que realmente se ejecuta.
+
+> **Próximamente:** agentes guía que te acompañan en las actividades y flujos que realizas.
 
 Kimeku es un único ejecutable: sin Node, sin dependencias, solo necesita PostgreSQL.
 
 ## Qué hace
 
-- **Procesos** documentados en Markdown, organizados en árbol, con historial de versiones y bloques de código sincronizados con repositorios GitHub y GitLab.
+- **Procesos** documentados paso a paso, organizados en jerarquía y con orden propio, y bloques de código sincronizados con repositorios GitHub y GitLab.
+- **Trazabilidad completa**: cada cambio en un proceso o flujo (contenido, jerarquía u orden) queda en su línea de tiempo con autor, fecha y motivo; compara versiones y restaura la que necesites.
 - **Bitácora** de decisiones e incidencias ligadas a procesos.
 - **Historial de ejecuciones**: cada vez que se ejecuta un proceso queda registrado paso a paso, con comentarios y adjuntos.
-- **Flows**: diseña flujos visuales y dispáralos por webhook; Kimeku los ejecuta nodo a nodo, con pasos que esperan a una persona.
+- **Flows**: diseña flujos visuales, con historial de versiones, y dispáralos por webhook; Kimeku los ejecuta nodo a nodo, con pasos que esperan a una persona.
 - **Todos** con recurrencia, alarmas push y vista de equipo según el organigrama.
 - **Portal de clientes**: cada cliente ve en tiempo real solo lo que compartes con él.
 - **Permisos por área, cliente y dueño**, con roles ADMIN, EDITOR, VIEWER y CLIENT.

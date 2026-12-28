@@ -5,6 +5,37 @@
 
 ---
 
+## 0. Visión (definida el 28-12-2026)
+
+**Kimeku sirve para gestionar las actividades del día a día y de los proyectos de una empresa, con trazabilidad de cómo se organiza.** Centraliza la documentación del paso a paso de cada proceso y flujo, con su jerarquía y su orden, y registra cómo cambia todo eso con el tiempo. Así es más fácil compartir ideas dentro del equipo, y el conocimiento no depende de pocas personas. Además, sigue el código vinculado en los repositorios para que la documentación no se aleje de lo que realmente se ejecuta.
+
+**Más adelante (después de la 1.0):** agentes guía que acompañan a cada persona en las actividades y flujos que realiza.
+
+### Prioridades que se desprenden
+1. **Trazabilidad completa** de procesos y flujos: qué cambió, quién, cuándo y por qué, incluidos los cambios de **jerarquía y orden**.
+2. **Jerarquía y orden** de las actividades como algo central, no secundario.
+3. **Actividades del día a día** (todos, historial de ejecuciones) ligadas a sus procesos.
+4. **Código vinculado** (GitHub/GitLab) al día con la documentación.
+5. *Baja prioridad:* funciones específicas para traspasar actividades de una persona a otra. Se beneficia de lo anterior, pero no tendrá desarrollo propio en la 1.0.
+
+### Huecos de trazabilidad en la v0.1.3 (verificados en el código)
+| Qué | Hoy | Para la v1 |
+|---|---|---|
+| Cambios de un **flow** | `updateFlow` sobrescribe nodos y aristas y solo incrementa `version`: **no queda historial**, el diseño anterior se pierde | Tabla `flow_versions` con una instantánea por versión, autor, nota y diff visual entre versiones |
+| **Reordenar o mover** procesos | `reorderProcesses` y `moveProcess` cambian `order`/`parentId` sin dejar registro | Cada cambio de jerarquía u orden queda en el historial (evento con posición anterior y nueva) |
+| **Ciclos** en la jerarquía | `moveProcess` los impide, pero `reorderProcesses` acepta un `parentId` sin comprobarlo | Validación única de la jerarquía en el backend, más una restricción en la BD |
+| Versiones de procesos | Sí (`ProcessVersion`, con autor y nota) | Mantener, añadir diff entre versiones y "restaurar esta versión" |
+| Versiones de bitácora | Sí, pero sin autor (`BitacoraVersion` no tiene `editedById`) | Añadir autor y nota |
+| Línea de tiempo común | Cada entidad guarda su historia a su manera | Tabla única de eventos (`activity_log`: entidad, acción, actor, antes/después, motivo) que alimenta las líneas de tiempo, la auditoría y, más adelante, a los agentes |
+
+### Cómo preparar la 1.0 para los agentes guía (sin construirlos todavía)
+- Pasos de procesos y flows **estructurados** (tipo de paso, responsable, entradas y salidas esperadas, criterio de "terminado"), no solo Markdown libre: un agente necesita saber en qué paso está la persona y qué sigue.
+- La tabla de eventos `activity_log`, como memoria de lo que pasó.
+- **Toda acción disponible por API** con permisos por scope: el agente actuará como una cuenta de servicio con los mismos permisos de la persona a la que acompaña, nunca con más.
+- Un hueco en el diseño (módulo `agents`, posiblemente `.ee`) y un tipo de nodo de flow reservado para "paso asistido".
+
+---
+
 ## 1. Qué falta definir
 
 Decisiones que conviene cerrar **antes de escribir código**, con mi recomendación para cada una.
@@ -12,11 +43,11 @@ Decisiones que conviene cerrar **antes de escribir código**, con mi recomendaci
 ### Producto
 | # | Decisión | Opciones | Recomendación |
 |---|---|---|---|
-| D1 | ¿Por qué nace Kimeku? Motivación y público (equipos internos, consultoras con clientes, ambos) | — | Escribirlo en 3–5 líneas; guía qué se prioriza y abre el README final |
-| D2 | ¿Qué papel tiene la IA? (el proyecto se llamó "doc-ia") | Nada / asistente para redactar procesos / búsqueda semántica / generar procesos desde código Git | Dejarla **fuera de la v1.0** pero diseñar el hueco (módulo `ai`), posiblemente `.ee` |
+| D1 | ~~¿Por qué nace Kimeku?~~ | — | ✅ **Decidido**: ver sección 0 |
+| D2 | ~~¿Qué papel tiene la IA?~~ | — | ✅ **Decidido**: agentes guía después de la 1.0; la 1.0 deja preparados los datos y la API (sección 0) |
 | D3 | ¿Qué funciones son Enterprise (`.ee`)? | SSO (OIDC/SAML), auditoría, multi-organización, IA, almacenamiento S3, retención | Definir la lista ya: cambia la estructura de carpetas y la licencia |
 | D4 | ¿Una organización por instalación o multi-tenant (SaaS)? | Single / multi | Single en v1.0, pero con `org_id` en todas las tablas desde el día 1 |
-| D5 | Alcance de la v1.0 | Paridad con v0.1.3 / paridad + motor de flows / + funciones nuevas | **Paridad + modelo de pertenencia + motor de flows básico**. Lo demás, v1.1+ |
+| D5 | Alcance de la v1.0 | Paridad con v0.1.3 / paridad + motor de flows / + funciones nuevas | **Paridad + trazabilidad completa (sección 0) + modelo de pertenencia + motor de flows básico**. Agentes guía y lo demás, v1.1+ |
 | D6 | Funciones nuevas deseadas | — | Listarlas y priorizarlas (MoSCoW) antes de la fase 2 |
 
 ### Técnica
@@ -120,7 +151,7 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 El borrador para la v1 está en [`README-v1-borrador.md`](./README-v1-borrador.md). Se reemplazará el `README.md` raíz **al publicar la 1.0.0**, no antes: hasta entonces el README actual sigue describiendo la versión en npm.
 
 Lo que cambia respecto al actual:
-- Abre con **por qué existe Kimeku** (pendiente de D1).
+- Abre con **por qué existe Kimeku** (ya redactado a partir de la sección 0).
 - Instalación por binario, Docker y npm (envoltorio).
 - Inicio rápido con los helpers del CLI (`kimeku setup`, `kimeku db create`, `kimeku secrets`).
 - Tabla de variables de configuración y referencia completa del CLI.
@@ -197,7 +228,7 @@ Todos los comandos que tocan secretos escriben con permisos `0600`, nunca imprim
 Cada fase termina con un criterio de salida verificable. No incluyo fechas: dependen del equipo disponible.
 
 **Fase 0 — Decisiones y red de seguridad (sobre la v0)**
-- Cerrar las decisiones de la sección 1 (por lo menos D1–D5, T1–T4, T11–T12, O1, O3).
+- Cerrar las decisiones de la sección 1 (por lo menos D3–D5, T1–T4, T11–T12, O1, O3).
 - Parche **v0.1.4** con los dos riesgos explotables hoy: SVG servido en línea y adjuntos con ruta libre (además de `requireRole` en `addStepComment`/`attachToStep`).
 - Tests de contrato de `/api/v1` contra la v0, usando la spec OpenAPI.
 - ✅ Salida: decisiones escritas en este documento; v0.1.4 publicada; suite de contrato pasando en la v0.
@@ -214,7 +245,8 @@ Cada fase termina con un criterio de salida verificable. No incluyo fechas: depe
 
 **Fase 3 — Paridad funcional**
 - Procesos y versiones, bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes y portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git.
-- ✅ Salida: la suite de contrato de la fase 0 pasa contra la v1; `kimeku migrate-from-v0` probado con una copia real de datos.
+- Trazabilidad: `activity_log`, `flow_versions`, registro de cambios de jerarquía y orden, diff y restauración de versiones.
+- ✅ Salida: la suite de contrato de la fase 0 pasa contra la v1; `kimeku migrate-from-v0` probado con una copia real de datos; cualquier cambio a un proceso o flow (contenido, jerarquía u orden) aparece en su línea de tiempo con autor y fecha.
 
 **Fase 4 — Motor de flows y novedades**
 - Ejecución de flows con la cola, nodos humanos (`WAITING_INPUT`), reintentos; funciones nuevas priorizadas en D6.
@@ -223,3 +255,6 @@ Cada fase termina con un criterio de salida verificable. No incluyo fechas: depe
 **Fase 5 — Publicación**
 - Binarios firmados, imagen Docker, envoltorio npm, `kimeku upgrade`, README final, `SECURITY.md`, guía de migración desde 0.x.
 - ✅ Salida: **v1.0.0** publicada; instalación limpia y migración desde 0.1.x probadas en Linux, macOS y Windows.
+
+**Después de la 1.0 — Agentes guía (v1.x)**
+- Agentes que acompañan en actividades y flujos usando los pasos estructurados, el `activity_log` y la API con los permisos de la persona.

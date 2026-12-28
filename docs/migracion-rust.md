@@ -68,7 +68,7 @@ Recomendado, con este alcance:
 - **Motor de flows:** cola en Postgres (`FOR UPDATE SKIP LOCKED`) con workers Tokio, ejecución nodo a nodo sobre `FlowNodeExecution`, reintentos y nodos `WAITING_INPUT` para pasos humanos.
 - **Estado compartido:** Postgres `LISTEN/NOTIFY` para SSE, scheduler con `pg_advisory_lock` para el cron, Tantivy o `pg_trgm` para búsqueda → varias instancias posibles.
 - **Corregir desde el inicio** los riesgos 2, 3 y 4: modelo de pertenencia de la sección 5, registro por invitación/configurable, comparación de tokens en tiempo constante.
-- **IA:** si era la idea original de "doc-ia", diseñarla como módulo (posiblemente `.ee`).
+- **IA:** agentes guía que acompañan en actividades y flujos, previstos para después de la 1.0 (ver "Visión" en `plan-migracion-rust.md`). En la 1.0 basta con dejar los datos y la API preparados.
 - **Tests de contrato:** antes de migrar, escribir tests contra la API actual usando la spec OpenAPI, para verificar paridad.
 
 ## 5. Pertenencia y permisos
