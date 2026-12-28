@@ -9,6 +9,8 @@ import {
   KeyRound,
   Layers,
   ListTodo,
+  Mail,
+  ScrollText,
   Plug,
   Tag,
   UserCog,
@@ -55,9 +57,11 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: "/configuracion/tags", label: "Etiquetas", icon: Tag, ribbon: "D" },
       { to: "/configuracion/usuarios", label: "Usuarios", icon: UserCog, ribbon: "E", roles: ["ADMIN"] },
-      { to: "/configuracion/api-keys", label: "API Keys", icon: KeyRound, ribbon: "F", roles: ["ADMIN"] },
-      { to: "/configuracion/integraciones", label: "Integraciones", icon: Plug, ribbon: "G", roles: ["ADMIN"] },
-      { to: "/docs" as NavItem["to"], label: "Docs API", icon: FileCode, ribbon: "H", external: true },
+      { to: "/configuracion/invitaciones", label: "Invitaciones", icon: Mail, ribbon: "F", roles: ["ADMIN"] },
+      { to: "/configuracion/api-keys", label: "API Keys", icon: KeyRound, ribbon: "G" },
+      { to: "/configuracion/integraciones", label: "Integraciones", icon: Plug, ribbon: "H", roles: ["ADMIN", "EDITOR"] },
+      { to: "/configuracion/auditoria", label: "Auditoría", icon: ScrollText, ribbon: "I", roles: ["ADMIN"] },
+      { to: "/docs" as NavItem["to"], label: "Docs API", icon: FileCode, ribbon: "J", external: true },
     ],
   },
 ]
