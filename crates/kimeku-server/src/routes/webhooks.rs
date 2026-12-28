@@ -23,7 +23,7 @@ use utoipa_axum::routes;
 
 use super::flows::{ExecutionCreated, MAX_INPUT_BYTES};
 use crate::activity::{self, Entry};
-use crate::domain::flows::store::{self, Lock};
+use crate::domain::flows::store::{self, Lock, finish_tx};
 use crate::{AppError, AppResult, AppState};
 
 pub const TOKEN_HEADER: &str = "x-kimeku-webhook-token";
@@ -162,46 +162,49 @@ async fn trigger_flow(
     };
 
     let mut tx = state.pool.begin().await?;
-    // Se vuelve a comprobar con la fila bloqueada (pudo cambiar el token o desactivarse).
-    let flow = store::load_flow(&mut tx, &org_id, &id, Lock::Share)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let current: (bool, Option<Vec<u8>>) =
-        sqlx::query_as("SELECT active, webhook_token_hash FROM flow_definitions WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let still_ok = current.0
-        && current
-            .1
-            .as_deref()
-            .is_some_and(|h| kimeku_core::crypto::ct_eq(&provided_hash, h));
-    if !still_ok {
-        return Err(AppError::NotFound);
+    let r: AppResult<_> = async {
+        // Se vuelve a comprobar con la fila bloqueada (pudo cambiar el token o desactivarse).
+        let flow = store::load_flow(&mut tx, &org_id, &id, Lock::Share)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let current: (bool, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT active, webhook_token_hash FROM flow_definitions WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let still_ok = current.0
+            && current
+                .1
+                .as_deref()
+                .is_some_and(|h| kimeku_core::crypto::ct_eq(&provided_hash, h));
+        if !still_ok {
+            return Err(AppError::NotFound);
+        }
+        let exec_id = store::enqueue(&mut tx, &flow, "webhook", None, input).await?;
+        activity::record_system(
+            &mut tx,
+            &org_id,
+            Entry {
+                entity_type: "flow_execution",
+                entity_id: &exec_id,
+                action: "created",
+                before: None,
+                after: Some(json!({
+                    "flowId": flow.id, "flowVersion": flow.version, "triggeredBy": "webhook",
+                })),
+                reason: None,
+            },
+        )
+        .await?;
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(ExecutionCreated {
+                execution_id: exec_id,
+            }),
+        ))
     }
-    let exec_id = store::enqueue(&mut tx, &flow, "webhook", None, input).await?;
-    activity::record_system(
-        &mut tx,
-        &org_id,
-        Entry {
-            entity_type: "flow_execution",
-            entity_id: &exec_id,
-            action: "created",
-            before: None,
-            after: Some(json!({
-                "flowId": flow.id, "flowVersion": flow.version, "triggeredBy": "webhook",
-            })),
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(ExecutionCreated {
-            execution_id: exec_id,
-        }),
-    ))
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[cfg(test)]

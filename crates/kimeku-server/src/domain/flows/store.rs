@@ -179,3 +179,28 @@ pub async fn notify(conn: &mut PgConnection, payload: &str) -> Result<(), sqlx::
         .await?;
     Ok(())
 }
+
+/// Cierra la transacción de un handler: `COMMIT` si `r` es `Ok`, `ROLLBACK` **explícito**
+/// si es `Err`.
+///
+/// Soltar una `sqlx::Transaction` solo encola el `ROLLBACK`, que se envía cuando la
+/// conexión se vuelve a usar; mientras tanto la conexión vuelve al pool con sus bloqueos
+/// (`FOR UPDATE`) tomados. El worker reclama con `SKIP LOCKED`, así que una ejecución
+/// bloqueada por un handler que falló (p. ej. un 409) quedaba invisible hasta entonces.
+pub async fn finish_tx<T>(
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    r: Result<T, AppError>,
+) -> Result<T, AppError> {
+    match r {
+        Ok(v) => {
+            tx.commit().await?;
+            Ok(v)
+        }
+        Err(e) => {
+            if let Err(re) = tx.rollback().await {
+                tracing::warn!(error = ?re, "no se pudo deshacer la transacción");
+            }
+            Err(e)
+        }
+    }
+}
