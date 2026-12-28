@@ -38,6 +38,20 @@
 
 ## 1. Qué falta definir
 
+### Decisiones tomadas (28-12-2026)
+| Tema | Decisión |
+|---|---|
+| Versión | La siguiente versión es la **0.2.0** (todavía no la 1.0). Donde este plan dice "1.0" o "v1", léase "0.2" |
+| Plataforma | **Solo Linux** por ahora (Ubuntu como principal). Windows y macOS quedan fuera |
+| Instalación | **Binario distribuido por npm** (`npm install -g @devitzperu/kimeku`, al estilo n8n). Docker/imagen de contenedores se decide más adelante |
+| PostgreSQL | **Mínimo 18, recomendado 19**, con extensiones en su versión más reciente. `kimeku setup`, `doctor` y `start` validan los requisitos y **no continúan** si falta algo |
+| Enterprise (candidatas) | Agentes de IA y **trazabilidad de la ejecución de procesos** (ejecutar procesos como un orquestador tipo n8n, con registro de cada ejecución). Lista final por definir |
+| Ejecución de procesos | Además de documentar, Kimeku **ejecuta** procesos/flows y registra cada ejecución paso a paso |
+| Versiones de librerías | Usar siempre las últimas versiones estables; actualizar las que tengan versión mayor nueva (p. ej. `@xyflow/react` 13) |
+| TypeScript | **TypeScript 7**, validando que las herramientas del frontend lo soporten |
+| Secretos | `kimeku secrets generate` con 128 caracteres por defecto (512 bits); rotación con `--restart`; API keys por usuario/servicio con scopes |
+| Ayuda del CLI | Cada comando con `-h`, `--help` y `kimeku help <comando>` |
+
 Decisiones que conviene cerrar **antes de escribir código**, con mi recomendación para cada una.
 
 ### Producto

@@ -1,0 +1,11 @@
+[package]
+name = "kimeku-authz"
+description = "Modelo de pertenencia y permisos de Kimeku (puro, sin E/S)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

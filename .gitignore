@@ -73,3 +73,14 @@ backups/
 *.sqlite
 *.sqlite3
 *.db
+
+# ── Kimeku 0.2 (Rust + web) ──
+/target/
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+secrets.env
+secrets.env.bak-*
+kimeku.toml
+/.kimeku/
+/data/
