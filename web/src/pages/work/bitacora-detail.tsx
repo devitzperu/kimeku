@@ -1,18 +1,19 @@
 import * as React from "react"
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
-import { Eye, Loader2, Pencil, Save, Trash2 } from "lucide-react"
+import { Eye, Loader2, Pencil, RotateCcw, Save, Trash2 } from "lucide-react"
 import {
   type BitacoraDetail,
-  type BitacoraSnapshot,
+  type BitacoraVersionRef,
   useBitacora,
   useBitacoraActivity,
+  useBitacoraDiff,
   useBitacoraVersion,
   useBitacoraVersions,
   useCreateBitacora,
   useDeleteBitacora,
+  useRestoreBitacoraVersion,
   useUpdateBitacora,
 } from "@/api/bitacora"
-import { useRole } from "@/api/lookups"
 import { errorMessage } from "@/api/query"
 import { ActivityTimeline } from "@/components/activity/activity-timeline"
 import type { UploadedFile } from "@/components/shared/file-upload"
@@ -138,7 +139,6 @@ export function BitacoraNewPage() {
 export function BitacoraPage() {
   const { id } = useParams({ from: "/_app/bitacora/$id" })
   const navigate = useNavigate()
-  const { canWrite, isAdmin, userId } = useRole()
   const entry = useBitacora(id)
   const update = useUpdateBitacora(id)
   const remove = useDeleteBitacora()
@@ -161,7 +161,8 @@ export function BitacoraPage() {
       </div>
     )
   const b = entry.data
-  const canEdit = isAdmin || (canWrite && b.authorId === userId)
+  // Capacidades calculadas por el servidor con `can()`.
+  const { canEdit, canDelete } = b
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -197,7 +198,7 @@ export function BitacoraPage() {
               Editar
             </Button>
           )}
-          {isAdmin && (
+          {canDelete && (
             <Button size="icon-sm" variant="ghost" className="text-danger" onClick={() => setDeleting(true)} aria-label="Eliminar entrada">
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
@@ -272,37 +273,44 @@ function BitacoraActivity({ id }: { id: string }) {
   return <ActivityTimeline {...timeline} diff={{ labels: LABELS, textFields: ["description"] }} />
 }
 
-const CURRENT = "actual"
+const CURRENT = "current"
 
-/** Instantánea comparable de la versión actual (mismo formato que las guardadas). */
-const currentSnapshot = (b: BitacoraDetail): BitacoraSnapshot => ({
-  title: b.title,
-  description: b.description,
-  processIds: b.processes.map((p) => p.id),
-  attachments: b.attachments.map((a) => ({ fileId: a.fileId, originalName: a.originalName, mimeType: a.mimeType, sizeBytes: a.sizeBytes })),
-})
+const toRef = (v: string): BitacoraVersionRef => (v === CURRENT ? CURRENT : Number(v))
 
-const comparable = (s: BitacoraSnapshot | undefined) =>
-  s ? { title: s.title, description: s.description ?? "", processIds: s.processIds ?? [], attachments: (s.attachments ?? []).map((a) => a.originalName) } : null
+/** Valor legible de un campo del diff: títulos de procesos y nombres de adjuntos en lugar de ids. */
+function displayValue(field: string, value: unknown, titles: Map<string, string>): unknown {
+  if (field === "processIds" && Array.isArray(value)) return value.map((id) => titles.get(String(id)) ?? String(id))
+  if (field === "attachments" && Array.isArray(value))
+    return value.map((a) => (a && typeof a === "object" && "originalName" in a ? String((a as { originalName: unknown }).originalName) : a))
+  return value
+}
 
-function BitacoraVersions({ entry }: { entry: BitacoraDetail }) {
+export function BitacoraVersions({ entry }: { entry: BitacoraDetail }) {
   const versions = useBitacoraVersions(entry.id)
+  const restore = useRestoreBitacoraVersion(entry.id)
   const items = React.useMemo(() => (versions.data ?? []).toSorted((a, b) => b.version - a.version), [versions.data])
   const [from, setFrom] = React.useState<string | null>(null)
   const [to, setTo] = React.useState<string>(CURRENT)
   const [viewing, setViewing] = React.useState<number | null>(null)
+  const [restoring, setRestoring] = React.useState<number | null>(null)
   // Por defecto: de la última versión guardada a la actual.
   const effectiveFrom = from ?? (items[0] ? String(items[0].version) : CURRENT)
-  const fromV = useBitacoraVersion(entry.id, effectiveFrom !== CURRENT ? Number(effectiveFrom) : null)
-  const toV = useBitacoraVersion(entry.id, to !== CURRENT ? Number(to) : null)
+  const diff = useBitacoraDiff(entry.id, items.length > 0 ? toRef(effectiveFrom) : null, items.length > 0 ? toRef(to) : null)
   const viewed = useBitacoraVersion(entry.id, viewing)
+  const titles = React.useMemo(() => new Map(entry.processes.map((p) => [p.id, p.title])), [entry.processes])
+  const { before, after } = React.useMemo(() => {
+    const b: Record<string, unknown> = {}
+    const a: Record<string, unknown> = {}
+    for (const c of diff.data?.changes ?? []) {
+      b[c.field] = displayValue(c.field, c.old, titles)
+      a[c.field] = displayValue(c.field, c.new, titles)
+    }
+    return { before: b, after: a }
+  }, [diff.data, titles])
 
   if (versions.isPending) return <LoadingBlock />
   if (versions.isError) return <ErrorBlock error={versions.error} onRetry={() => void versions.refetch()} />
   if (items.length === 0) return <EmptyLine>Sin versiones anteriores: la entrada no se ha editado.</EmptyLine>
-  const snap = (key: string, q: typeof fromV) => (key === CURRENT ? currentSnapshot(entry) : q.data?.data)
-  const before = comparable(snap(effectiveFrom, fromV))
-  const after = comparable(snap(to, toV))
 
   const options = [{ value: CURRENT, label: `Actual (v${entry.version})` }, ...items.map((v) => ({ value: String(v.version), label: `v${v.version} · ${fmtDate(v.createdAt)}` }))]
 
@@ -318,14 +326,21 @@ function BitacoraVersions({ entry }: { entry: BitacoraDetail }) {
               </div>
               <p className="text-xs text-fg-muted">{v.editedByName ?? "—"}</p>
               {v.note && <p className="mt-1 text-xs">{v.note}</p>}
-              <Button variant="ghost" size="sm" className="mt-1 h-7 text-xs" onClick={() => setViewing(v.version)} aria-label={`Ver v${v.version}`}>
-                <Eye className="h-3 w-3" aria-hidden />
-                Ver
-              </Button>
+              <div className="mt-1 flex flex-wrap gap-1">
+                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setViewing(v.version)} aria-label={`Ver v${v.version}`}>
+                  <Eye className="h-3 w-3" aria-hidden />
+                  Ver
+                </Button>
+                {entry.canRestore && (
+                  <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setRestoring(v.version)} aria-label={`Restaurar v${v.version}`}>
+                    <RotateCcw className="h-3 w-3" aria-hidden />
+                    Restaurar
+                  </Button>
+                )}
+              </div>
             </li>
           ))}
         </ol>
-        <p className="text-xs text-fg-subtle">La bitácora no tiene restauración: para volver atrás, copia el contenido de una versión y guarda.</p>
       </Section>
       <div className="min-w-0 space-y-6">
         {viewing !== null ? (
@@ -356,16 +371,37 @@ function BitacoraVersions({ entry }: { entry: BitacoraDetail }) {
               <span>a</span>
               <VersionSelect value={to} onChange={setTo} options={options} label="Versión final" />
             </div>
-            {fromV.isFetching || toV.isFetching ? (
-              <LoadingBlock rows={2} />
-            ) : effectiveFrom === to ? (
+            {effectiveFrom === to ? (
               <EmptyLine>Elige dos versiones distintas.</EmptyLine>
+            ) : diff.isPending ? (
+              <LoadingBlock rows={2} label="Calculando diferencias" />
+            ) : diff.isError ? (
+              <ErrorBlock error={diff.error} onRetry={() => void diff.refetch()} />
             ) : (
               <DiffViewer before={before} after={after} labels={LABELS} textFields={["description"]} />
             )}
           </Section>
         )}
       </div>
+
+      <ConfirmDialog
+        open={restoring !== null}
+        onOpenChange={(o) => !o && setRestoring(null)}
+        title={`¿Restaurar la versión ${restoring}?`}
+        description="Se crea una versión nueva con el título, el contenido y los procesos vinculados de esa versión (solo los que aún puedes ver). Los adjuntos no cambian. La versión actual queda en el historial."
+        confirmLabel="Restaurar"
+        pending={restore.isPending}
+        onConfirm={() =>
+          restoring !== null &&
+          restore.mutate(restoring, {
+            onSuccess: () => {
+              setRestoring(null)
+              setFrom(null)
+              setTo(CURRENT)
+            },
+          })
+        }
+      />
     </div>
   )
 }

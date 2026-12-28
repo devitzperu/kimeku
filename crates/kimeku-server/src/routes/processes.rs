@@ -168,6 +168,8 @@ pub struct ProcessDetail {
     pub breadcrumbs: Vec<ProcessRef>,
     /// Si quien consulta puede editarlo.
     pub can_edit: bool,
+    /// Si quien consulta puede borrarlo (ADMIN).
+    pub can_delete: bool,
 }
 
 /// Bloque de código en una creación/edición. Con `id` se actualiza un bloque existente
@@ -266,6 +268,7 @@ pub struct ReorderResult {
 
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = ProcessVersionSummary)]
 pub struct VersionSummary {
     pub version: i32,
     pub note: Option<String>,
@@ -285,6 +288,7 @@ pub struct VersionList {
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = ProcessVersionDetail)]
 pub struct VersionDetail {
     pub version: i32,
     pub current: bool,
@@ -902,6 +906,7 @@ async fn load_detail(
         children,
         breadcrumbs,
         can_edit: can(p, Action::Update, &Resource::Process(info.clone())).is_ok(),
+        can_delete: can(p, Action::Delete, &Resource::Process(info.clone())).is_ok(),
     })
 }
 

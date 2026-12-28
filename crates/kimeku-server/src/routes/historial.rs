@@ -3,7 +3,8 @@
 //! - Los pasos son los hijos directos del proceso, en orden (si no tiene hijos, un único
 //!   paso: el propio proceso). Se guarda la versión del proceso ejecutada.
 //! - Solo usuarios internos que ven el proceso. `CLIENT` nunca.
-//! - Avanzar pasos e iniciar/terminar/cancelar: el dueño (EDITOR+) o un ADMIN.
+//! - Avanzar pasos e iniciar/terminar/cancelar: el dueño (EDITOR+), su superior en el
+//!   organigrama (EDITOR+, [`Resource::HistorialRun`]) o un ADMIN.
 //! - Comentar y adjuntar: EDITOR+ que vea el historial.
 //! - Cada transición queda en `activity_log` (entidad `historial`) en la misma transacción:
 //!   es la "trazabilidad de ejecución".
@@ -23,8 +24,9 @@ use crate::attachments::{self, AttachmentView, Parent};
 use crate::auth::Auth;
 use crate::domain::files::{self as fdom, ownership};
 use crate::domain::flows::store::finish_tx;
-use crate::domain::historial::timeline::{self, ActivityPage, TimelineQuery};
+use crate::domain::historial::timeline::{self, TimelinePage, TimelineQuery};
 use crate::domain::historial::ts;
+use crate::domain::todos::hierarchy;
 use crate::routes::bitacora::{
     page_limit, require_read, validate_ids, validate_text, validate_title,
 };
@@ -51,6 +53,26 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 // ───────────────────────── Tipos ─────────────────────────
 
+/// Estado de un historial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HistorialStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+/// Estado de un paso de un historial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HistorialStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+}
+
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct HistorialSummary {
@@ -61,7 +83,7 @@ pub struct HistorialSummary {
     pub process_version: Option<i32>,
     pub owner_id: Option<String>,
     pub owner_name: Option<String>,
-    /// `PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED`
+    #[schema(value_type = HistorialStatus)]
     pub status: String,
     pub steps_total: i64,
     pub steps_done: i64,
@@ -94,7 +116,7 @@ pub struct HistorialStep {
     pub process_id: String,
     pub process_title: String,
     pub position: i32,
-    /// `PENDING` | `IN_PROGRESS` | `COMPLETED` | `SKIPPED`
+    #[schema(value_type = HistorialStepStatus)]
     pub status: String,
     pub notes: Option<String>,
     pub started_at: Option<String>,
@@ -110,6 +132,13 @@ pub struct HistorialDetail {
     pub summary: HistorialSummary,
     pub notes: Option<String>,
     pub steps: Vec<HistorialStep>,
+    /// Si quien consulta puede iniciar/terminar/cancelar y avanzar pasos (dueño, su
+    /// superior en el organigrama o ADMIN; siempre EDITOR+).
+    pub can_execute: bool,
+    /// Si puede comentar y adjuntar en los pasos.
+    pub can_comment: bool,
+    /// Si puede borrarlo (ADMIN).
+    pub can_delete: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -119,7 +148,7 @@ pub struct ListQuery {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
     pub process_id: Option<String>,
-    /// `PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED`
+    #[param(value_type = Option<HistorialStatus>)]
     pub status: Option<String>,
     pub owner_id: Option<String>,
 }
@@ -170,6 +199,47 @@ async fn load_resource(conn: &mut PgConnection, p: &Principal, id: &str) -> AppR
         .ok_or(AppError::NotFound)?;
     require_read(p, &res)?;
     Ok(res)
+}
+
+/// Recurso con los datos del organigrama ([`Resource::HistorialRun`]): además del dueño,
+/// su superior puede ejecutar. Para otros recursos lo devuelve tal cual.
+async fn run_resource(
+    conn: &mut PgConnection,
+    p: &Principal,
+    res: Resource,
+) -> AppResult<Resource> {
+    let Resource::Historial { process, owner_id } = res else {
+        return Ok(res);
+    };
+    let owner_is_subordinate = match owner_id.as_deref() {
+        Some(owner) if owner != p.user_id && p.role.is_internal() => {
+            hierarchy::is_ancestor(conn, &p.org_id, &p.user_id, owner).await?
+        }
+        _ => false,
+    };
+    Ok(Resource::HistorialRun {
+        process,
+        owner_id,
+        owner_is_subordinate,
+    })
+}
+
+/// Como [`load_resource`], con los datos del organigrama (para ejecutar).
+async fn load_run_resource(
+    conn: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+) -> AppResult<Resource> {
+    let res = load_resource(conn, p, id).await?;
+    run_resource(conn, p, res).await
+}
+
+/// Autoriza `Execute` **sin bloquear** (se repite con el bloqueo tomado).
+async fn preauthorize_execute(state: &AppState, p: &Principal, id: &str) -> AppResult<()> {
+    let mut conn = state.pool.acquire().await?;
+    let res = load_run_resource(&mut conn, p, id).await?;
+    can(p, Action::Execute, &res)?;
+    Ok(())
 }
 
 /// Bloquea el historial (`FOR UPDATE`) y devuelve su estado; 404 si no existe.
@@ -328,10 +398,19 @@ async fn load_detail(
             attachments: atts,
         });
     }
+    let res = ownership::historial_resource(conn, org_id, id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let can_comment = can(p, Action::Comment, &res).is_ok();
+    let can_delete = can(p, Action::Delete, &res).is_ok();
+    let run = run_resource(conn, p, res).await?;
     Ok(HistorialDetail {
         summary,
         notes,
         steps: out_steps,
+        can_execute: can(p, Action::Execute, &run).is_ok(),
+        can_comment,
+        can_delete,
     })
 }
 
@@ -476,16 +555,45 @@ async fn create_historial(
     )?;
     let title = validate_title(&body.title)?;
     let notes = validate_text(body.notes.as_deref(), MAX_NOTES, "las notas")?;
-    if body.process_id.is_empty() || body.process_id.len() > MAX_ID {
+    let mut tx = state.pool.begin().await?;
+    let r: AppResult<_> = async {
+        let id = create_in_tx(
+            &mut tx,
+            &p,
+            &body.process_id,
+            &title,
+            notes.as_deref(),
+            None,
+        )
+        .await?;
+        load_detail(&mut tx, &p, &id).await
+    }
+    .await;
+    let detail = finish_tx(tx, r).await?;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+/// Crea un historial (estado `PENDING`) del proceso `process_id` dentro de la transacción,
+/// con sus pasos y la entrada `created` en `activity_log`. El proceso debe ser visible para
+/// `p` (400 si no) y `p` debe poder crear historiales (403). `todo_id`: actividad desde la
+/// que se inicia (queda en la trazabilidad). Devuelve el id.
+pub(crate) async fn create_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    process_id: &str,
+    title: &str,
+    notes: Option<&str>,
+    todo_id: Option<&str>,
+) -> AppResult<String> {
+    if process_id.is_empty() || process_id.len() > MAX_ID {
         return Err(AppError::bad_request("proceso no encontrado"));
     }
-    let mut tx = state.pool.begin().await?;
-    let info = ownership::process_info(&mut tx, &p.org_id, &body.process_id)
+    let info = ownership::process_info(&mut *tx, &p.org_id, process_id)
         .await?
-        .filter(|i| can(&p, Action::Read, &Resource::Process(i.clone())).is_ok())
+        .filter(|i| can(p, Action::Read, &Resource::Process(i.clone())).is_ok())
         .ok_or_else(|| AppError::bad_request("proceso no encontrado"))?;
     can(
-        &p,
+        p,
         Action::Create,
         &Resource::Historial {
             process: info,
@@ -494,7 +602,7 @@ async fn create_historial(
     )?;
     let process_version: i32 =
         sqlx::query_scalar("SELECT version FROM processes WHERE id = $1 AND org_id = $2")
-            .bind(&body.process_id)
+            .bind(process_id)
             .bind(&p.org_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -502,32 +610,32 @@ async fn create_historial(
     let children: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM processes WHERE parent_id = $1 AND org_id = $2 ORDER BY position, id",
     )
-    .bind(&body.process_id)
+    .bind(process_id)
     .bind(&p.org_id)
     .fetch_all(&mut *tx)
     .await?;
-    let child_infos = ownership::process_infos(&mut tx, &p.org_id, &children).await?;
+    let child_infos = ownership::process_infos(&mut *tx, &p.org_id, &children).await?;
     let mut steps: Vec<String> = children
         .into_iter()
         .filter(|c| {
             child_infos
                 .get(c)
-                .is_some_and(|i| can(&p, Action::Read, &Resource::Process(i.clone())).is_ok())
+                .is_some_and(|i| can(p, Action::Read, &Resource::Process(i.clone())).is_ok())
         })
         .collect();
     if steps.is_empty() {
-        steps.push(body.process_id.clone());
+        steps.push(process_id.to_owned());
     }
     let id: String = sqlx::query_scalar(
         "INSERT INTO historiales (org_id, title, process_id, process_version, owner_id, notes)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(&p.org_id)
-    .bind(&title)
-    .bind(&body.process_id)
+    .bind(title)
+    .bind(process_id)
     .bind(process_version)
     .bind(&p.user_id)
-    .bind(&notes)
+    .bind(notes)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
@@ -538,25 +646,18 @@ async fn create_historial(
     .bind(&steps)
     .execute(&mut *tx)
     .await?;
-    record(
-        &mut tx,
-        &p,
-        &id,
-        "created",
-        None,
-        Some(serde_json::json!({
-            "title": title,
-            "processId": body.process_id,
-            "processVersion": process_version,
-            "stepProcessIds": steps,
-            "notes": notes,
-        })),
-        None,
-    )
-    .await?;
-    let detail = load_detail(&mut tx, &p, &id).await?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(detail)))
+    let mut after = serde_json::json!({
+        "title": title,
+        "processId": process_id,
+        "processVersion": process_version,
+        "stepProcessIds": steps,
+        "notes": notes,
+    });
+    if let Some(t) = todo_id {
+        after["todoId"] = serde_json::json!(t);
+    }
+    record(tx, p, &id, "created", None, Some(after), None).await?;
+    Ok(id)
 }
 
 /// Detalle con pasos, comentarios y adjuntos.
@@ -645,10 +746,11 @@ async fn transition_historial(
     to: &str,
     action: &str,
 ) -> AppResult<HistorialDetail> {
+    preauthorize_execute(state, p, id).await?;
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let status = lock_historial(&mut tx, &p.org_id, id).await?;
-        let res = load_resource(&mut tx, p, id).await?;
+        let res = load_run_resource(&mut tx, p, id).await?;
         can(p, Action::Execute, &res)?;
         if !from.contains(&status.as_str()) {
             return Err(AppError::bad_request(format!(
@@ -765,11 +867,17 @@ async fn transition_step(
     body: StepTransition,
 ) -> AppResult<HistorialDetail> {
     let notes = validate_text(body.notes.as_deref(), MAX_NOTES, "las notas")?;
+    {
+        let mut conn = state.pool.acquire().await?;
+        let hid = step_historial(&mut conn, &p.org_id, step_id).await?;
+        drop(conn);
+        preauthorize_execute(state, p, &hid).await?;
+    }
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let hid = step_historial(&mut tx, &p.org_id, step_id).await?;
         let h_status = lock_historial(&mut tx, &p.org_id, &hid).await?;
-        let res = load_resource(&mut tx, p, &hid).await?;
+        let res = load_run_resource(&mut tx, p, &hid).await?;
         can(p, Action::Execute, &res)?;
         if !matches!(h_status.as_str(), "PENDING" | "IN_PROGRESS") {
             return Err(AppError::bad_request(format!(
@@ -1049,7 +1157,7 @@ async fn attach_files(
     path = "/historial/{id}/activity",
     tag = "historial",
     params(("id" = String, Path), TimelineQuery),
-    responses((status = 200, body = ActivityPage), (status = 401), (status = 404)),
+    responses((status = 200, body = TimelinePage), (status = 401), (status = 404)),
     security(("session" = []), ("api_key" = []))
 )]
 async fn historial_activity(
@@ -1057,7 +1165,7 @@ async fn historial_activity(
     Auth(p): Auth,
     Path(id): Path<String>,
     Query(q): Query<TimelineQuery>,
-) -> AppResult<Json<ActivityPage>> {
+) -> AppResult<Json<TimelinePage>> {
     let mut conn = state.pool.acquire().await?;
     load_resource(&mut conn, &p, &id).await?;
     Ok(Json(

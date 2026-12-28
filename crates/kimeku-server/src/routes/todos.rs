@@ -43,12 +43,94 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_todos, create_todo))
         .routes(routes!(quick_add))
         .routes(routes!(team_todos))
+        .routes(routes!(todo_counts))
+        .routes(routes!(start_historial_from_todo))
         .routes(routes!(get_todo, update_todo, patch_todo, delete_todo))
         .routes(routes!(list_events))
         .routes(routes!(transition))
 }
 
 // ───────────────────────── Tipos de la API ─────────────────────────
+
+/// Estado de una actividad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+/// Prioridad de una actividad: `0` normal, `1` media, `2` alta.
+pub struct TodoPriority;
+
+impl utoipa::PartialSchema for TodoPriority {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::schema::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::Integer)
+            .format(Some(utoipa::openapi::SchemaFormat::KnownFormat(
+                utoipa::openapi::KnownFormat::Int32,
+            )))
+            .enum_values(Some([0, 1, 2]))
+            .description(Some("0 (normal), 1 (media), 2 (alta)"))
+            .into()
+    }
+}
+
+impl ToSchema for TodoPriority {}
+
+/// Tipo de evento de la línea de tiempo de una actividad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TodoEventType {
+    Created,
+    Started,
+    Paused,
+    Completed,
+    Reopened,
+    Cancelled,
+}
+
+/// Conteo de mis actividades (o las de mi equipo) por estado.
+#[derive(Debug, Default, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoCounts {
+    pub pending: i64,
+    pub in_progress: i64,
+    pub completed: i64,
+    pub cancelled: i64,
+    /// Pendientes o en curso con vencimiento pasado.
+    pub overdue: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+pub struct CountsQuery {
+    /// `true`: las de mis subordinados en el organigrama (sin incluir las mías).
+    #[serde(default)]
+    pub team: bool,
+}
+
+/// Cuerpo opcional de `start-historial`.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartHistorialInput {
+    /// Notas iniciales del historial.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Resultado de iniciar un historial desde una actividad.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartHistorialResult {
+    pub todo: TodoView,
+    /// Id del historial creado (`GET /api/historial/{id}`).
+    pub historial_id: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TagRef {
@@ -66,9 +148,9 @@ pub struct TodoView {
     pub owner_name: String,
     pub title: String,
     pub description: Option<String>,
-    /// PENDING | IN_PROGRESS | COMPLETED | CANCELLED
+    #[schema(value_type = TodoStatus)]
     pub status: String,
-    /// 0 (normal) a 2 (alta)
+    #[schema(value_type = TodoPriority)]
     pub priority: i32,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub due_at: Option<Ts>,
@@ -96,6 +178,33 @@ pub struct TodoView {
     pub created_at: Ts,
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: Ts,
+    /// Historial (ejecución del proceso) iniciado desde esta actividad, si quien consulta
+    /// puede verlo.
+    pub historial_id: Option<String>,
+    #[schema(value_type = Option<crate::routes::historial::HistorialStatus>)]
+    pub historial_status: Option<String>,
+    /// Si quien consulta puede editarla o borrarla (solo el dueño).
+    #[sqlx(skip)]
+    pub can_edit: bool,
+    /// Si puede cambiar su estado (`start`, `complete`, ...; solo el dueño).
+    #[sqlx(skip)]
+    pub can_transition: bool,
+}
+
+impl TodoView {
+    /// Calcula las capacidades de `p` sobre la actividad con `can()`.
+    fn with_flags(mut self, p: &Principal) -> Self {
+        let res = Resource::Todo {
+            org_id: p.org_id.clone(),
+            owner_id: self.owner_id.clone(),
+            visible_to_client: self.visible_to_client,
+            client_id: self.client_id.clone(),
+            owner_is_subordinate: false,
+        };
+        self.can_edit = can(p, Action::Update, &res).is_ok();
+        self.can_transition = can(p, Action::Execute, &res).is_ok();
+        self
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -123,6 +232,7 @@ pub struct TodoInput {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<TodoPriority>)]
     pub priority: Option<i32>,
     #[serde(default)]
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -161,6 +271,7 @@ pub struct TodoPatch {
     #[schema(value_type = Option<String>, nullable)]
     pub description: Option<Option<String>>,
     #[serde(default)]
+    #[schema(value_type = Option<TodoPriority>)]
     pub priority: Option<i32>,
     #[serde(default, deserialize_with = "double_option")]
     #[schema(value_type = Option<String>, format = DateTime, nullable)]
@@ -212,8 +323,8 @@ pub struct ActorRef {
 #[serde(rename_all = "camelCase")]
 pub struct TodoEventView {
     pub id: String,
-    /// CREATED | STARTED | PAUSED | COMPLETED | REOPENED | CANCELLED
     #[serde(rename = "type")]
+    #[schema(value_type = TodoEventType)]
     pub kind: String,
     pub actor: Option<ActorRef>,
     pub reason: Option<String>,
@@ -233,7 +344,7 @@ pub struct TeamGroup {
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query, rename_all = "camelCase")]
 pub struct ListQuery {
-    /// PENDING | IN_PROGRESS | COMPLETED | CANCELLED
+    #[param(value_type = Option<TodoStatus>)]
     pub status: Option<String>,
     /// Vencimiento desde (RFC 3339, inclusive).
     pub due_from: Option<String>,
@@ -252,6 +363,7 @@ pub struct ListQuery {
 pub struct TeamQuery {
     /// Usuario raíz del equipo (por defecto, quien consulta).
     pub root_user_id: Option<String>,
+    #[param(value_type = Option<TodoStatus>)]
     pub status: Option<String>,
     pub due_from: Option<String>,
     pub due_to: Option<String>,
@@ -292,10 +404,11 @@ struct TodoRow {
     visible_to_client: bool,
     client_id: Option<String>,
     created_at: Ts,
+    historial_id: Option<String>,
 }
 
 const ROW_COLUMNS: &str = "id, org_id, owner_id, title, description, status, priority, due_at, alarm_at, \
-     rrule, rrule_until, parent_todo_id, process_id, visible_to_client, client_id, created_at";
+     rrule, rrule_until, parent_todo_id, process_id, visible_to_client, client_id, created_at, historial_id";
 
 impl TodoRow {
     fn portal_client(&self) -> Option<&str> {
@@ -319,6 +432,7 @@ impl TodoRow {
             "processId": self.process_id,
             "visibleToClient": self.visible_to_client,
             "clientId": self.client_id,
+            "historialId": self.historial_id,
         })
     }
 }
@@ -327,6 +441,7 @@ impl TodoRow {
 /// `$3` es ADMIN, `$4` áreas del usuario (para decidir si ve el proceso vinculado).
 fn view_select() -> String {
     let vis = process_visible_internal_sql("p", 2, 3, 4);
+    let hvis = process_visible_internal_sql("hp", 2, 3, 4);
     format!(
         "SELECT t.id, t.owner_id, u.name AS owner_name, t.title, t.description, t.status, t.priority,
                 t.due_at, t.alarm_at, t.alarm_sent_at, t.rrule, t.rrule_until, t.parent_todo_id,
@@ -337,11 +452,15 @@ fn view_select() -> String {
                     SELECT json_agg(json_build_object('id', tg.id, 'name', tg.name, 'color', tg.color) ORDER BY tg.name)
                     FROM todo_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.todo_id = t.id
                 ), '[]'::json) AS tags,
-                t.completed_at, t.created_at, t.updated_at
+                t.completed_at, t.created_at, t.updated_at,
+                CASE WHEN hp.id IS NOT NULL AND (h.owner_id IS NOT DISTINCT FROM $2 OR {hvis}) THEN h.id END AS historial_id,
+                CASE WHEN hp.id IS NOT NULL AND (h.owner_id IS NOT DISTINCT FROM $2 OR {hvis}) THEN h.status END AS historial_status
          FROM todos t
          JOIN users u ON u.id = t.owner_id
          LEFT JOIN clients c ON c.id = t.client_id AND c.org_id = t.org_id
          LEFT JOIN processes p ON p.id = t.process_id AND p.org_id = t.org_id
+         LEFT JOIN historiales h ON h.id = t.historial_id AND h.org_id = t.org_id
+         LEFT JOIN processes hp ON hp.id = h.process_id AND hp.org_id = t.org_id
          WHERE t.org_id = $1"
     )
 }
@@ -381,14 +500,15 @@ fn parse_date_param(s: Option<&str>, name: &str) -> AppResult<Option<Ts>> {
 
 async fn fetch_view(conn: &mut PgConnection, p: &Principal, id: &str) -> AppResult<TodoView> {
     let sql = format!("{} AND t.id = $5", view_select());
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let v: TodoView = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&p.org_id)
         .bind(&p.user_id)
         .bind(p.is_admin())
         .bind(&p.area_ids)
         .bind(id)
         .fetch_one(conn)
-        .await?)
+        .await?;
+    Ok(v.with_flags(p))
 }
 
 async fn load_row(
@@ -899,6 +1019,7 @@ async fn list_todos(
     } else {
         None
     };
+    let items = items.into_iter().map(|v| v.with_flags(&p)).collect();
     Ok(Json(TodoPage { items, next_cursor }))
 }
 
@@ -1035,6 +1156,7 @@ async fn team_todos(
         if can(&p, Action::Read, &res).is_err() {
             continue;
         }
+        let t = t.with_flags(&p);
         match groups.last_mut() {
             Some(g) if g.user_id == t.owner_id => g.todos.push(t),
             _ => groups.push(TeamGroup {
@@ -1045,6 +1167,179 @@ async fn team_todos(
         }
     }
     Ok(Json(groups))
+}
+
+/// Conteo por estado de mis actividades, o con `?team=true` de las de mis subordinados en el
+/// organigrama (para el panel de inicio).
+#[utoipa::path(get, path = "/todos/counts", tag = "todos", params(CountsQuery),
+    responses((status = 200, body = TodoCounts), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)),
+    security(("session" = []), ("api_key" = [])))]
+async fn todo_counts(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Query(q): Query<CountsQuery>,
+) -> AppResult<Json<TodoCounts>> {
+    can(
+        &p,
+        Action::Read,
+        &Resource::Kind {
+            org_id: p.org_id.clone(),
+            kind: Kind::Todo,
+        },
+    )?;
+    require_internal(&p)?;
+    let mut conn = state.pool.acquire().await?;
+    let owners = if q.team {
+        hierarchy::subordinate_user_ids(&mut conn, &p.org_id, &p.user_id).await?
+    } else {
+        vec![p.user_id.clone()]
+    };
+    // Defensa en profundidad: cada dueño contado debe ser legible con `can()`.
+    let owners: Vec<String> = owners
+        .into_iter()
+        .filter(|o| {
+            can(
+                &p,
+                Action::Read,
+                &Resource::Todo {
+                    org_id: p.org_id.clone(),
+                    owner_id: o.clone(),
+                    visible_to_client: false,
+                    client_id: None,
+                    owner_is_subordinate: *o != p.user_id,
+                },
+            )
+            .is_ok()
+        })
+        .collect();
+    if owners.is_empty() {
+        return Ok(Json(TodoCounts::default()));
+    }
+    let (pending, in_progress, completed, cancelled, overdue, total): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'PENDING'),
+                    count(*) FILTER (WHERE status = 'IN_PROGRESS'),
+                    count(*) FILTER (WHERE status = 'COMPLETED'),
+                    count(*) FILTER (WHERE status = 'CANCELLED'),
+                    count(*) FILTER (WHERE status IN ('PENDING', 'IN_PROGRESS') AND due_at < now()),
+                    count(*)
+             FROM todos WHERE org_id = $1 AND owner_id = ANY($2)",
+    )
+    .bind(&p.org_id)
+    .bind(&owners)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Json(TodoCounts {
+        pending,
+        in_progress,
+        completed,
+        cancelled,
+        overdue,
+        total,
+    }))
+}
+
+/// Inicia un historial (ejecución paso a paso) del proceso vinculado a la actividad, con su
+/// título, y lo vincula. Solo el dueño; la actividad debe tener un proceso visible y estar
+/// `PENDING` (pasa a `IN_PROGRESS` con un evento `STARTED`) o `IN_PROGRESS`. Queda en la
+/// trazabilidad de la actividad (`historial_started`) y del historial (`created`).
+#[utoipa::path(post, path = "/todos/{id}/start-historial", tag = "todos", params(("id" = String, Path)),
+    request_body(content = Option<StartHistorialInput>, description = "Opcional"),
+    responses(
+        (status = 201, body = StartHistorialResult),
+        (status = 400, body = ErrorBody, description = "Sin proceso o proceso no visible"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "Ya tiene historial o está terminada")
+    ),
+    security(("session" = []), ("api_key" = [])))]
+async fn start_historial_from_todo(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<String>,
+    body: Option<Json<StartHistorialInput>>,
+) -> AppResult<(StatusCode, Json<StartHistorialResult>)> {
+    require_internal(&p)?;
+    let notes = body.and_then(|Json(b)| b.notes);
+    let notes = crate::routes::bitacora::validate_text(
+        notes.as_deref(),
+        crate::routes::historial::MAX_NOTES,
+        "las notas",
+    )?;
+    let mut tx = state.pool.begin().await?;
+    let r = start_historial_in_tx(&mut tx, &p, &id, notes.as_deref()).await;
+    Ok((StatusCode::CREATED, Json(finish_tx(tx, r).await?)))
+}
+
+async fn start_historial_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    notes: Option<&str>,
+) -> AppResult<StartHistorialResult> {
+    // Autoriza sin bloquear y luego bloquea la fila y vuelve a comprobar.
+    let row = authorize(tx, p, id, Action::Execute, true).await?;
+    if row.historial_id.is_some() {
+        return Err(AppError::Conflict(
+            "la actividad ya tiene un historial".into(),
+        ));
+    }
+    if !matches!(row.status.as_str(), "PENDING" | "IN_PROGRESS") {
+        return Err(AppError::Conflict(format!(
+            "no se puede iniciar un historial de una actividad en estado {}",
+            row.status
+        )));
+    }
+    let Some(process_id) = row.process_id.clone() else {
+        return Err(AppError::bad_request(
+            "la actividad no está vinculada a un proceso",
+        ));
+    };
+    let hid =
+        crate::routes::historial::create_in_tx(tx, p, &process_id, &row.title, notes, Some(id))
+            .await
+            .map_err(|e| match e {
+                AppError::BadRequest(_) => AppError::bad_request("proceso no válido"),
+                other => other,
+            })?;
+    sqlx::query(
+        "UPDATE todos SET historial_id = $3, status = 'IN_PROGRESS' WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(&p.org_id)
+    .bind(&hid)
+    .execute(&mut *tx)
+    .await?;
+    if row.status == "PENDING" {
+        insert_event(tx, id, "STARTED", p, Some("historial iniciado")).await?;
+    }
+    activity::record(
+        tx,
+        p,
+        Entry {
+            entity_type: "todo",
+            entity_id: id,
+            action: "historial_started",
+            before: Some(json!({ "status": row.status, "historialId": null })),
+            after: Some(json!({ "status": "IN_PROGRESS", "historialId": hid })),
+            reason: None,
+        },
+    )
+    .await?;
+    if let Some(client) = row.portal_client() {
+        portal::notify(tx, &p.org_id, client, portal::PortalEventKind::Upsert, id).await?;
+    }
+    Ok(StartHistorialResult {
+        todo: fetch_view(tx, p, id).await?,
+        historial_id: hid,
+    })
 }
 
 /// Detalle de una actividad (dueño, superiores o ADMIN).

@@ -1,11 +1,13 @@
 /**
- * Línea de tiempo de actividad (`activity_log`) de procesos, bitácora, historial y global.
+ * Línea de tiempo de actividad (`activity_log`) de procesos, bitácora, historial, el feed
+ * del panel y la auditoría global.
  *
- * Nota: en el OpenAPI, `ActivityPage` colisiona entre módulos: la de procesos/global usa
- * `nextCursor` numérico y la de bitácora/historial, texto. Aquí se acepta cualquiera.
+ * Los cursores son numéricos en `ActivityPage`/`FeedPage` (procesos, global, feed) y de
+ * texto en `TimelinePage` (bitácora, historial). Aquí se acepta cualquiera.
  */
 import { useInfiniteQuery } from "@tanstack/react-query"
 import type { ActivityItem as TimelineItem } from "@/components/activity/activity-timeline"
+import { api, unwrap } from "./client"
 import { errorMessage } from "./query"
 
 export type ApiActivity = {
@@ -16,6 +18,8 @@ export type ApiActivity = {
   actorName?: string | null
   entityType?: string
   entityId?: string
+  /** Solo en el feed (`/api/activity/feed`). */
+  entityTitle?: string | null
   reason?: string | null
   before?: unknown
   after?: unknown
@@ -36,6 +40,7 @@ export function toTimelineItem(a: ApiActivity): TimelineItem {
     actor: actorName ? { id: a.actorId ?? undefined, name: actorName } : null,
     createdAt: a.createdAt,
     entityType: a.entityType,
+    entityTitle: a.entityTitle ?? null,
     reason: a.reason ?? null,
     before: asRecord(a.before),
     after: asRecord(a.after),
@@ -70,4 +75,11 @@ export function useActivityFeed(
       onLoadMore: () => void q.fetchNextPage(),
     },
   }
+}
+
+/** Feed del panel: lo que ha pasado en lo que puedo ver (`/api/activity/feed`). */
+export function useDashboardFeed(limit = 15) {
+  return useActivityFeed(["activity", "feed", limit], async (cursor: ActivityCursor | undefined) =>
+    unwrap(api.GET("/api/activity/feed", { params: { query: { limit, cursor: cursor === undefined ? undefined : Number(cursor) } } })),
+  )
 }

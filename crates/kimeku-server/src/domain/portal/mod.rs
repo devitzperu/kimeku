@@ -171,7 +171,7 @@ pub struct PortalTodo {
     pub id: String,
     pub title: String,
     pub description: Option<String>,
-    /// PENDING | IN_PROGRESS | COMPLETED | CANCELLED
+    #[schema(value_type = crate::routes::todos::TodoStatus)]
     pub status: String,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub due_at: Option<Ts>,

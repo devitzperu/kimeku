@@ -15,9 +15,9 @@ export async function fetchMe(): Promise<Me | null> {
   }
 }
 
-/** Normaliza la respuesta de sesión (`MeResponse.role` llega como texto). */
+/** Normaliza la respuesta de sesión. */
 export function toMe(raw: Schemas["MeResponse"]): Me {
-  return { ...raw, role: raw.role as Role }
+  return { ...raw, role: raw.role }
 }
 
 export function useMe() {

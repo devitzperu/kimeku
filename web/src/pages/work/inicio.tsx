@@ -1,11 +1,10 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { BookOpen, Clock, FileText, ListTodo, type LucideIcon } from "lucide-react"
-import { type ActivityCursor, useActivityFeed } from "@/api/activity"
+import { AlarmClock, BookOpen, Clock, FileText, ListTodo, type LucideIcon, Users } from "lucide-react"
+import { useDashboardFeed } from "@/api/activity"
 import { useBitacoraList } from "@/api/bitacora"
 import { api, unwrap } from "@/api/client"
 import { useHistorialList } from "@/api/historial"
-import { useRole } from "@/api/lookups"
 import { useProcessList } from "@/api/processes"
 import { ActivityTimeline } from "@/components/activity/activity-timeline"
 import { PageHeader } from "@/components/layout/page-header"
@@ -14,22 +13,30 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { SECTIONS } from "@/pages/sections"
 import { Progress } from "./historial-list"
 
-/** Cuenta mis actividades de un estado (primera página de 200; "200+" si hay más). */
-function useTodoCount(status: string) {
+/** Conteo por estado de mis actividades o, con `team`, de las de mis subordinados (`/api/todos/counts`). */
+export function useTodoCounts(team: boolean) {
   return useQuery({
-    queryKey: ["todos", "count", status],
-    queryFn: async () => {
-      const page = await unwrap(api.GET("/api/todos", { params: { query: { status, limit: 200 } } }))
-      return { count: page.items.length, more: Boolean(page.nextCursor) }
-    },
+    queryKey: ["todos", "counts", { team }],
+    queryFn: () => unwrap(api.GET("/api/todos/counts", { params: { query: { team } } })),
   })
+}
+
+type StatQuery = { isPending: boolean; isError: boolean; data?: { count: number; more: boolean } }
+
+/** Adapta un conteo del servidor al formato de `<Stat>`. */
+function countOf(q: ReturnType<typeof useTodoCounts>, pick: (c: NonNullable<ReturnType<typeof useTodoCounts>["data"]>) => number): StatQuery {
+  return { isPending: q.isPending, isError: q.isError, data: q.data ? { count: pick(q.data), more: false } : undefined }
 }
 
 export function InicioPage() {
   const def = SECTIONS.inicio
-  const { isAdmin } = useRole()
-  const pending = useTodoCount("PENDING")
-  const inProgress = useTodoCount("IN_PROGRESS")
+  const mine = useTodoCounts(false)
+  const team = useTodoCounts(true)
+  const pending = countOf(mine, (c) => c.pending)
+  const inProgress = countOf(mine, (c) => c.inProgress)
+  const overdue = countOf(mine, (c) => c.overdue)
+  const teamOpen = countOf(team, (c) => c.pending + c.inProgress)
+  const hasTeam = (team.data?.total ?? 0) > 0
   const processes = useProcessList()
   const running = useHistorialList({ status: "IN_PROGRESS" }, 5)
   const bitacora = useBitacoraList({}, 5)
@@ -44,6 +51,8 @@ export function InicioPage() {
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat icon={ListTodo} label="Mis actividades pendientes" query={pending} to="/todos" />
         <Stat icon={ListTodo} label="Mis actividades en curso" query={inProgress} to="/todos" />
+        {(overdue.data?.count ?? 0) > 0 && <Stat icon={AlarmClock} label="Mis actividades vencidas" query={overdue} to="/todos" />}
+        {hasTeam && <Stat icon={Users} label="Abiertas en mi equipo" query={teamOpen} to="/todos" />}
         <Stat
           icon={Clock}
           label="Ejecuciones en curso"
@@ -134,21 +143,21 @@ export function InicioPage() {
           )}
         </Section>
 
-        {isAdmin && <OrgActivity />}
+        <RecentActivity />
       </div>
     </div>
   )
 }
 
-/** Actividad de toda la organización (solo ADMIN puede leer `/api/activity`). */
-function OrgActivity() {
-  const { timeline } = useActivityFeed(["activity", "global"], async (cursor: ActivityCursor | undefined) => {
-    const data = await unwrap(api.GET("/api/activity", { params: { query: { limit: 15, cursor: cursor === undefined ? undefined : Number(cursor) } } }))
-    return data
-  })
+/**
+ * Actividad reciente de lo que puedo ver (`/api/activity/feed`): procesos visibles, bitácoras,
+ * y actividades y ejecuciones mías y de mi equipo. El servidor decide la visibilidad.
+ */
+function RecentActivity() {
+  const { timeline } = useDashboardFeed(15)
   return (
-    <Section title="Actividad reciente de la organización">
-      <ActivityTimeline {...timeline} showEntity />
+    <Section title="Actividad reciente">
+      <ActivityTimeline {...timeline} showEntity emptyText="Sin actividad reciente" />
     </Section>
   )
 }
@@ -161,7 +170,7 @@ function Stat({
 }: {
   icon: LucideIcon
   label: string
-  query: { isPending: boolean; isError: boolean; data?: { count: number; more: boolean } }
+  query: StatQuery
   to: "/todos" | "/historial" | "/procesos"
 }) {
   return (

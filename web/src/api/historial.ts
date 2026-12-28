@@ -5,7 +5,7 @@ import { api, type Schemas, unwrap } from "./client"
 export type HistorialSummary = Schemas["HistorialSummary"]
 export type HistorialDetail = Schemas["HistorialDetail"]
 export type HistorialStep = Schemas["HistorialStep"]
-export type HistorialFilters = { processId?: string; status?: string; ownerId?: string }
+export type HistorialFilters = { processId?: string; status?: Schemas["HistorialStatus"]; ownerId?: string }
 
 /** Título que pone el servidor a los pasos de procesos que la persona no puede ver. */
 export const HIDDEN_STEP_TITLE = "(sin acceso)"

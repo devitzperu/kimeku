@@ -27,6 +27,7 @@ const ENTITY: &str = "org_node";
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_nodes, create_node))
+        .routes(routes!(list_subordinates))
         .routes(routes!(get_node, update_node, delete_node))
         .routes(routes!(move_node))
 }
@@ -50,6 +51,25 @@ pub struct OrgNodeView {
 pub struct OrgNodeList {
     /// Lista plana ordenada por padre y posición (el árbol se arma con `parentId`).
     pub items: Vec<OrgNodeView>,
+}
+
+/// Usuario por debajo de quien consulta en el organigrama.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct Subordinate {
+    pub user_id: String,
+    pub name: String,
+    pub email: String,
+    #[schema(value_type = crate::routes::users::UserRole)]
+    pub role: String,
+    /// Puesto (título del nodo del organigrama).
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SubordinateList {
+    /// Ordenados por nombre. Sin usuarios desactivados.
+    pub items: Vec<Subordinate>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -265,6 +285,37 @@ async fn list_nodes(State(state): State<AppState>, Auth(p): Auth) -> AppResult<J
 }
 
 /// Un nodo (usuarios internos).
+/// Usuarios por debajo de quien consulta en el organigrama (recursivo, sin incluirse).
+/// Vacío si no está en el organigrama.
+#[utoipa::path(get, path = "/org-nodes/subordinates", tag = "organigrama",
+    responses((status = 200, body = SubordinateList), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)))]
+async fn list_subordinates(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+) -> AppResult<Json<SubordinateList>> {
+    can(&p, Action::Read, &node_kind(&p))?;
+    // `UNION` (no `UNION ALL`): termina aunque hubiera un ciclo.
+    let items: Vec<Subordinate> = sqlx::query_as(
+        "WITH RECURSIVE tree(id) AS (
+             SELECT id FROM org_nodes WHERE org_id = $1 AND user_id = $2
+             UNION
+             SELECT n.id FROM org_nodes n JOIN tree t ON n.parent_id = t.id WHERE n.org_id = $1
+         )
+         SELECT DISTINCT ON (u.name, u.id) u.id AS user_id, u.name, u.email::text AS email, u.role, n.title
+         FROM tree t
+         JOIN org_nodes n ON n.id = t.id AND n.org_id = $1
+         JOIN users u ON u.id = n.user_id AND u.org_id = $1
+         WHERE u.id <> $2 AND u.disabled_at IS NULL
+         ORDER BY u.name, u.id
+         LIMIT 1000",
+    )
+    .bind(&p.org_id)
+    .bind(&p.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(SubordinateList { items }))
+}
+
 #[utoipa::path(get, path = "/org-nodes/{id}", tag = "organigrama", params(("id" = String, Path)),
     responses((status = 200, body = OrgNodeView), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn get_node(

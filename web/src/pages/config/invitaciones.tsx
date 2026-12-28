@@ -86,7 +86,7 @@ export function InvitacionesPage() {
                     <TableRow key={i.id}>
                       <TableCell className="font-medium">{i.email}</TableCell>
                       <TableCell>
-                        {ROLE_LABEL[i.role as Role] ?? i.role}
+                        {ROLE_LABEL[i.role] ?? i.role}
                         {i.clientId && <span className="text-xs text-fg-muted"> · {clientName(i.clientId) ?? "cliente"}</span>}
                       </TableCell>
                       <TableCell>

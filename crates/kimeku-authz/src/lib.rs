@@ -123,6 +123,37 @@ impl Scope {
         Self::ALL.iter().copied().find(|sc| sc.as_str() == s)
     }
 
+    /// Descripción breve (en español) para mostrar en la interfaz.
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::ReadProcesses => "Leer procesos y catálogos",
+            Scope::WriteProcesses => "Crear y editar procesos",
+            Scope::ReadBitacora => "Leer bitácora",
+            Scope::WriteBitacora => "Escribir en la bitácora",
+            Scope::ReadHistorial => "Leer historial de ejecuciones",
+            Scope::WriteHistorial => "Registrar ejecuciones",
+            Scope::ReadTodos => "Leer actividades",
+            Scope::WriteTodos => "Crear y editar actividades",
+            Scope::ReadFlows => "Leer flujos",
+            Scope::WriteFlows => "Editar flujos",
+            Scope::ExecuteFlows => "Ejecutar flujos",
+            Scope::ReadFiles => "Descargar archivos",
+            Scope::WriteFiles => "Subir archivos",
+            Scope::Admin => "Administración (todo)",
+        }
+    }
+
+    /// Scopes que `p` puede conceder a una API key nueva: los permitidos para su rol
+    /// ([`Scope::allowed_for_role`]) y, si la petición llega con una API key, solo los que
+    /// esa clave ya tiene.
+    pub fn grantable_by(p: &Principal) -> Vec<Scope> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|s| s.allowed_for_role(p.role) && p.has_scope(*s))
+            .collect()
+    }
+
     /// Scope de solo lectura.
     pub fn is_read(self) -> bool {
         self.as_str().starts_with("read:")
@@ -653,6 +684,24 @@ mod tests {
             uploaded_by: Some("u2".into()),
         };
         assert!(can(&principal(Role::Admin), Action::Update, &f2).is_err());
+    }
+
+    #[test]
+    fn grantable_scopes_follow_role_and_key() {
+        let viewer = principal(Role::Viewer);
+        assert!(Scope::grantable_by(&viewer).iter().all(|s| s.is_read()));
+        let editor = principal(Role::Editor);
+        let g = Scope::grantable_by(&editor);
+        assert!(!g.contains(&Scope::Admin) && g.contains(&Scope::ExecuteFlows));
+        assert!(Scope::grantable_by(&principal(Role::Client)).is_empty());
+        assert_eq!(
+            Scope::grantable_by(&principal(Role::Admin)).len(),
+            Scope::ALL.len()
+        );
+        let mut key = principal(Role::Admin);
+        key.scopes = Some(vec![Scope::ReadTodos]);
+        assert_eq!(Scope::grantable_by(&key), vec![Scope::ReadTodos]);
+        assert!(Scope::ALL.iter().all(|s| !s.label().is_empty()));
     }
 
     #[test]

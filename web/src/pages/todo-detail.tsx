@@ -1,12 +1,12 @@
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeft, Pencil, Trash2 } from "lucide-react"
+import { ArrowLeft, Pencil, PlayCircle, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { api, unwrap } from "@/api/client"
 import { errorMessage } from "@/api/query"
 import { ActivityTimeline, type ActivityItem } from "@/components/activity/activity-timeline"
-import { qk, useSession } from "@/components/admin/catalog"
+import { qk } from "@/components/admin/catalog"
 import { TagChip } from "@/components/admin/color-picker"
 import { ConfirmDialog } from "@/components/admin/confirm-dialog"
 import { ErrorPanel, LoadingRows } from "@/components/admin/query-state"
@@ -22,7 +22,6 @@ import { formatDateTime } from "@/lib/utils"
 
 export function TodoDetailPage() {
   const { id = "" } = useParams({ strict: false })
-  const me = useSession()
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [editing, setEditing] = React.useState(false)
@@ -45,6 +44,17 @@ export function TodoDetailPage() {
     },
   })
 
+  const startHistorial = useMutation({
+    mutationFn: () => unwrap(api.POST("/api/todos/{id}/start-historial", { params: { path: { id } } })),
+    onSuccess: (r) => {
+      qc.setQueryData(qk.todo(id), r.todo)
+      void qc.invalidateQueries({ queryKey: qk.todos })
+      void qc.invalidateQueries({ queryKey: ["historial"] })
+      toast.success("Ejecución iniciada")
+      void navigate({ to: "/historial/$id", params: { id: r.historialId } })
+    },
+  })
+
   const back = (
     <Button asChild variant="ghost" size="sm" className="-ml-3">
       <Link to="/todos">
@@ -58,7 +68,9 @@ export function TodoDetailPage() {
   if (todo.error) return <div className="space-y-4">{back}<ErrorPanel error={todo.error} onRetry={() => void todo.refetch()} /></div>
 
   const t = todo.data
-  const canEdit = t.ownerId === me?.id
+  // Capacidades calculadas por el servidor con `can()` (solo el dueño edita y cambia el estado).
+  const { canEdit, canTransition } = t
+  const canStartHistorial = canTransition && Boolean(t.processId) && !t.historialId && (t.status === "PENDING" || t.status === "IN_PROGRESS")
   const timeline: ActivityItem[] = (events.data ?? [])
     .map((e) => ({
       id: e.id,
@@ -86,6 +98,16 @@ export function TodoDetailPage() {
         "—"
       ),
     ],
+    [
+      "Ejecución",
+      t.historialId ? (
+        <Link key="h" to="/historial/$id" params={{ id: t.historialId }} className="text-accent hover:underline">
+          Ver ejecución{t.historialStatus ? ` (${statusMeta(t.historialStatus).label.toLowerCase()})` : ""}
+        </Link>
+      ) : (
+        "—"
+      ),
+    ],
     ["Portal del cliente", t.visibleToClient ? `Visible para ${t.clientName ?? "el cliente"}` : "No visible"],
     ["Completada", formatDateTime(t.completedAt)],
     ["Creada", formatDateTime(t.createdAt)],
@@ -99,19 +121,30 @@ export function TodoDetailPage() {
         title={t.title}
         description={t.description ?? undefined}
         actions={
-          canEdit ? (
+          canEdit || canTransition ? (
             <>
-              {availableTransitions(t.status).map((a) => (
-                <Button key={a} variant={a === "complete" ? "default" : "outline"} size="sm" onClick={() => setAction(a)}>
-                  {TRANSITIONS[a].label}
+              {canStartHistorial && (
+                <Button variant="outline" size="sm" onClick={() => startHistorial.mutate()} disabled={startHistorial.isPending}>
+                  <PlayCircle aria-hidden />
+                  Iniciar ejecución del proceso
                 </Button>
-              ))}
-              <Button variant="outline" size="icon-sm" onClick={() => setEditing(true)} aria-label="Editar">
-                <Pencil aria-hidden />
-              </Button>
-              <Button variant="outline" size="icon-sm" onClick={() => setDeleting(true)} aria-label="Eliminar">
-                <Trash2 aria-hidden />
-              </Button>
+              )}
+              {canTransition &&
+                availableTransitions(t.status).map((a) => (
+                  <Button key={a} variant={a === "complete" ? "default" : "outline"} size="sm" onClick={() => setAction(a)}>
+                    {TRANSITIONS[a].label}
+                  </Button>
+                ))}
+              {canEdit && (
+                <>
+                  <Button variant="outline" size="icon-sm" onClick={() => setEditing(true)} aria-label="Editar">
+                    <Pencil aria-hidden />
+                  </Button>
+                  <Button variant="outline" size="icon-sm" onClick={() => setDeleting(true)} aria-label="Eliminar">
+                    <Trash2 aria-hidden />
+                  </Button>
+                </>
+              )}
             </>
           ) : undefined
         }

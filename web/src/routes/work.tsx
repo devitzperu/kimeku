@@ -3,10 +3,16 @@
  * Las páginas pesadas se cargan bajo demanda (`lazyRouteComponent`) para mantener el bundle partido.
  */
 import { createRoute, lazyRouteComponent } from "@tanstack/react-router"
+import type { Schemas } from "@/api/client"
 import type { AppRoute } from "@/router"
 
 /** Búsqueda opcional de los formularios "nuevo" (p. ej. `?parentId=` o `?processId=`). */
 const optionalString = (v: unknown) => (typeof v === "string" && v.length > 0 && v.length <= 200 ? v : undefined)
+
+type HistorialStatus = Schemas["HistorialStatus"]
+const HISTORIAL_STATUSES: readonly string[] = ["PENDING", "IN_PROGRESS", "COMPLETED", "CANCELLED"] satisfies HistorialStatus[]
+/** Estado de historial válido en la búsqueda (otro valor se ignora). */
+const historialStatus = (v: unknown) => (typeof v === "string" && HISTORIAL_STATUSES.includes(v) ? (v as HistorialStatus) : undefined)
 
 export function createWorkRoutes(appRoute: AppRoute) {
   const inicio = createRoute({
@@ -80,9 +86,9 @@ export function createWorkRoutes(appRoute: AppRoute) {
   const historial = createRoute({
     getParentRoute: () => appRoute,
     path: "/historial",
-    validateSearch: (s: Record<string, unknown>): { processId?: string; status?: string; ownerId?: string } => ({
+    validateSearch: (s: Record<string, unknown>): { processId?: string; status?: HistorialStatus; ownerId?: string } => ({
       processId: optionalString(s.processId),
-      status: optionalString(s.status),
+      status: historialStatus(s.status),
       ownerId: optionalString(s.ownerId),
     }),
     component: lazyRouteComponent(() => import("@/pages/work/historial-list"), "HistorialListPage"),
