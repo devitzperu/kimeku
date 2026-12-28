@@ -1,0 +1,201 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Kimeku API",
+    "description": "PLACEHOLDER escrito a mano para la ola 1 del frontend. Se reemplaza con `bun run gen:api` (kimeku openapi) cuando el CLI exponga la especificación real.",
+    "version": "0.2.0"
+  },
+  "paths": {
+    "/api/healthz": {
+      "get": {
+        "tags": ["sistema"],
+        "operationId": "healthz",
+        "responses": {
+          "200": { "description": "", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "tags": ["auth"],
+        "operationId": "me",
+        "responses": {
+          "200": { "description": "Sesión actual", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Me" } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": ["auth"],
+        "operationId": "login",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Sesión iniciada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Me" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["auth"],
+        "operationId": "logout",
+        "responses": { "204": { "description": "Sesión cerrada" } }
+      }
+    },
+    "/api/invitations/{token}": {
+      "get": {
+        "tags": ["auth"],
+        "operationId": "getInvitation",
+        "parameters": [{ "name": "token", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Invitation" } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/invitations/{token}/accept": {
+      "post": {
+        "tags": ["auth"],
+        "operationId": "acceptInvitation",
+        "parameters": [{ "name": "token", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptInvitationRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Cuenta creada y sesión iniciada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Me" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/search": {
+      "get": {
+        "tags": ["busqueda"],
+        "operationId": "search",
+        "parameters": [
+          { "name": "q", "in": "query", "required": true, "schema": { "type": "string", "minLength": 2 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchResults" } } } }
+        }
+      }
+    },
+    "/api/files": {
+      "post": {
+        "tags": ["archivos"],
+        "operationId": "uploadFile",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": { "file": { "type": "string", "format": "binary" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Archivo subido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FileInfo" } } } },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "Error": {
+        "description": "Error",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorBody" } } }
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "required": ["status", "version"],
+        "properties": { "status": { "type": "string" }, "version": { "type": "string" } }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "$ref": "#/components/schemas/ErrorDetail" } }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": { "code": { "type": "string" }, "message": { "type": "string" } }
+      },
+      "Role": { "type": "string", "enum": ["ADMIN", "EDITOR", "VIEWER", "CLIENT"] },
+      "Me": {
+        "type": "object",
+        "required": ["id", "email", "name", "role", "csrfToken"],
+        "properties": {
+          "id": { "type": "string" },
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "role": { "$ref": "#/components/schemas/Role" },
+          "clientId": { "type": ["string", "null"] },
+          "image": { "type": ["string", "null"] },
+          "csrfToken": { "type": "string" }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "required": ["email", "password"],
+        "properties": { "email": { "type": "string", "format": "email" }, "password": { "type": "string" } }
+      },
+      "Invitation": {
+        "type": "object",
+        "required": ["email", "role", "expiresAt"],
+        "properties": {
+          "email": { "type": "string" },
+          "role": { "$ref": "#/components/schemas/Role" },
+          "orgName": { "type": ["string", "null"] },
+          "invitedBy": { "type": ["string", "null"] },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AcceptInvitationRequest": {
+        "type": "object",
+        "required": ["name", "password"],
+        "properties": { "name": { "type": "string", "maxLength": 120 }, "password": { "type": "string", "minLength": 12 } }
+      },
+      "SearchHitType": { "type": "string", "enum": ["process", "todo", "bitacora", "client", "flow", "historial"] },
+      "SearchHit": {
+        "type": "object",
+        "required": ["type", "id", "title"],
+        "properties": {
+          "type": { "$ref": "#/components/schemas/SearchHitType" },
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "subtitle": { "type": ["string", "null"] }
+        }
+      },
+      "SearchResults": {
+        "type": "object",
+        "required": ["hits"],
+        "properties": { "hits": { "type": "array", "items": { "$ref": "#/components/schemas/SearchHit" } } }
+      },
+      "FileInfo": {
+        "type": "object",
+        "required": ["id", "filename", "mimeType", "size"],
+        "properties": {
+          "id": { "type": "string" },
+          "filename": { "type": "string" },
+          "mimeType": { "type": "string" },
+          "size": { "type": "integer", "format": "int64" }
+        }
+      }
+    }
+  }
+}
