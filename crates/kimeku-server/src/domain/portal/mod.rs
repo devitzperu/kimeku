@@ -177,24 +177,21 @@ pub struct PortalTodo {
     pub due_at: Option<Ts>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub completed_at: Option<Ts>,
+    /// Título del proceso vinculado, solo si ese proceso está compartido con el cliente.
     pub process_title: Option<String>,
-    pub area_names: Vec<String>,
     #[serde(skip)]
     #[sqlx(default)]
     pub owner_id: String,
 }
 
 /// SELECT común de la vista del portal. `$1` = org, `$2` = cliente.
-const PORTAL_SELECT: &str = "SELECT t.id, t.title, t.description, t.status, t.due_at, t.completed_at,
-        p.title AS process_title,
-        ARRAY(
-            SELECT DISTINCT a.name FROM areas a
-            WHERE a.org_id = t.org_id AND (
-                a.id IN (SELECT am.area_id FROM area_members am WHERE am.user_id = t.owner_id)
-                OR a.id IN (SELECT pa.area_id FROM process_areas pa WHERE pa.process_id = t.process_id)
-            )
-            ORDER BY a.name
-        ) AS area_names,
+/// No expone datos internos: el título del proceso solo si está compartido con el cliente
+/// (`process_clients`) y nunca nombres de áreas.
+const PORTAL_SELECT: &str =
+    "SELECT t.id, t.title, t.description, t.status, t.due_at, t.completed_at,
+        CASE WHEN EXISTS (
+            SELECT 1 FROM process_clients pc WHERE pc.process_id = p.id AND pc.client_id = $2
+        ) THEN p.title END AS process_title,
         t.owner_id
      FROM todos t
      LEFT JOIN processes p ON p.id = t.process_id AND p.org_id = t.org_id

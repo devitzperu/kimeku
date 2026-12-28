@@ -1,9 +1,10 @@
 //! Alarmas de actividades por Web Push (cada 60 s, una sola instancia a la vez).
 //!
-//! 1. En una transacción corta se reclaman las alarmas vencidas
-//!    (`alarm_at <= now()`, `alarm_sent_at IS NULL`, `PENDING`) con
-//!    `FOR UPDATE SKIP LOCKED LIMIT 200`, se marcan como enviadas (o, si son recurrentes, se
-//!    adelantan a la siguiente ocurrencia) y se registra la trazabilidad.
+//! 1. Se leen sin bloqueos las alarmas vencidas (`alarm_at <= now()`,
+//!    `alarm_sent_at IS NULL`, `PENDING`, dueño activo e interno; hasta 200) y se calcula la
+//!    siguiente alarma de las recurrentes. Después, en una transacción corta, se bloquean con
+//!    `FOR UPDATE SKIP LOCKED` las que no cambiaron, se marcan como enviadas (o se adelantan a
+//!    la siguiente ocurrencia) y se registra la trazabilidad.
 //! 2. Fuera de la transacción se envían los avisos a las suscripciones del dueño
 //!    (entrega "como mucho una vez": una caída a mitad no repite avisos).
 //! 3. Las suscripciones que responden 404/410 se borran.
@@ -140,16 +141,7 @@ async fn run(state: &AppState, any_endpoint: bool) -> anyhow::Result<AlarmStats>
         .map(|(endpoint, p256dh, auth, payload)| {
             let vapid = &vapid;
             async move {
-                let r = send(
-                    state,
-                    vapid,
-                    &endpoint,
-                    &p256dh,
-                    &auth,
-                    &payload,
-                    any_endpoint,
-                )
-                .await;
+                let r = send(vapid, &endpoint, &p256dh, &auth, &payload, any_endpoint).await;
                 (endpoint, r)
             }
         })
@@ -182,122 +174,180 @@ async fn run(state: &AppState, any_endpoint: bool) -> anyhow::Result<AlarmStats>
     Ok(stats)
 }
 
-/// Reclama las alarmas vencidas y las marca (transacción corta).
-async fn claim(state: &AppState) -> anyhow::Result<Vec<Due>> {
-    let mut tx = state.pool.begin().await?;
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<Ts>,
-        Option<Ts>,
-        Option<String>,
-        Option<Ts>,
-        Option<String>,
-        Ts,
-    )> = sqlx::query_as(
-        "SELECT t.id, t.org_id, t.owner_id, t.title, t.description, t.due_at, t.alarm_at,
-                t.rrule, t.rrule_until, t.parent_todo_id, t.created_at
-         FROM todos t
-         WHERE t.alarm_at <= now() AND t.alarm_sent_at IS NULL AND t.status = 'PENDING'
-         ORDER BY t.alarm_at
-         LIMIT $1
-         FOR UPDATE OF t SKIP LOCKED",
-    )
-    .bind(BATCH)
-    .fetch_all(&mut *tx)
-    .await?;
+/// Alarma candidata leída sin bloqueos.
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    id: String,
+    org_id: String,
+    owner_id: String,
+    title: String,
+    description: Option<String>,
+    due_at: Option<Ts>,
+    alarm_at: Option<Ts>,
+    rrule: Option<String>,
+    rrule_until: Option<Ts>,
+    root_due_at: Option<Ts>,
+    root_created_at: Ts,
+}
 
+/// Dueños que pueden recibir avisos: activos e internos (nunca `CLIENT`).
+const ACTIVE_OWNER: &str = "u.disabled_at IS NULL AND u.role <> 'CLIENT'";
+
+/// Reclama las alarmas vencidas y las marca.
+///
+/// 1. Sin bloqueos: lee las candidatas y calcula la siguiente alarma de las recurrentes
+///    (CPU con límite de tiempo, fuera del runtime async).
+/// 2. Transacción corta: bloquea (`SKIP LOCKED`) solo las que siguen igual que al leerlas y
+///    las marca; las que cambiaron entretanto quedan para la pasada siguiente.
+async fn claim(state: &AppState) -> anyhow::Result<Vec<Due>> {
+    let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.id, t.org_id, t.owner_id, t.title, t.description, t.due_at, t.alarm_at,
+                t.rrule, t.rrule_until,
+                COALESCE(r.due_at, CASE WHEN r.id IS NULL THEN t.due_at END) AS root_due_at,
+                COALESCE(r.created_at, t.created_at) AS root_created_at
+         FROM todos t
+         JOIN users u ON u.id = t.owner_id AND u.org_id = t.org_id
+         LEFT JOIN todos r ON r.id = COALESCE(t.parent_todo_id, t.id) AND r.org_id = t.org_id
+         WHERE t.alarm_at <= now() AND t.alarm_sent_at IS NULL AND t.status = 'PENDING'
+           AND {ACTIVE_OWNER}
+         ORDER BY t.alarm_at
+         LIMIT $1"
+    )))
+    .bind(BATCH)
+    .fetch_all(&state.pool)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Recurrente: la alarma pasa a la siguiente ocurrencia con la misma antelación.
     let now = Ts::now();
-    let mut out = Vec::with_capacity(rows.len());
-    for (
-        id,
-        org_id,
-        owner_id,
-        title,
-        description,
-        due_at,
-        alarm_at,
-        rrule,
-        until,
-        parent,
-        created_at,
-    ) in rows
-    {
-        // Recurrente: la alarma pasa a la siguiente ocurrencia con la misma antelación.
+    let mut planned: Vec<(Candidate, Option<Ts>)> = Vec::with_capacity(candidates.len());
+    for c in candidates {
         let mut next_alarm = None;
-        if let Some(rule) = &rrule {
-            let (dtstart, anchor) = match &parent {
-                Some(root) => sqlx::query_as::<_, (Option<Ts>, Ts)>(
-                    "SELECT due_at, created_at FROM todos WHERE id = $1 AND org_id = $2",
-                )
-                .bind(root)
-                .bind(&org_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .unwrap_or((due_at, created_at)),
-                None => (due_at, created_at),
-            };
-            let lead = match (due_at, alarm_at) {
+        if let Some(rule) = &c.rrule {
+            let lead = match (c.due_at, c.alarm_at) {
                 (Some(d), Some(a)) => d.0.duration_since(a.0),
                 _ => jiff::SignedDuration::ZERO,
             };
             let after = now.0.checked_add(lead).unwrap_or(now.0);
-            next_alarm = recurrence::next_occurrence_after(
+            next_alarm = recurrence::next_occurrence_after_bounded(
                 rule,
-                dtstart.map(|d| d.0),
-                anchor.0,
-                until.map(|u| u.0),
+                c.root_due_at.map(|d| d.0),
+                c.root_created_at.0,
+                c.rrule_until.map(|u| u.0),
                 after,
             )
+            .await
             .and_then(|occ| occ.checked_sub(lead).ok())
             .map(Ts);
+        }
+        planned.push((c, next_alarm));
+    }
+
+    let mut tx = state.pool.begin().await?;
+    match mark(&mut tx, planned).await {
+        Ok(out) => {
+            tx.commit().await?;
+            Ok(out)
+        }
+        Err(e) => {
+            if let Err(re) = tx.rollback().await {
+                tracing::warn!(error = ?re, "alarmas: no se pudo deshacer la transacción");
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn mark(
+    tx: &mut sqlx::PgConnection,
+    planned: Vec<(Candidate, Option<Ts>)>,
+) -> anyhow::Result<Vec<Due>> {
+    let ids: Vec<String> = planned.iter().map(|(c, _)| c.id.clone()).collect();
+    #[allow(clippy::type_complexity)]
+    let locked: Vec<(
+        String,
+        Option<Ts>,
+        Option<Ts>,
+        Option<String>,
+        Option<Ts>,
+        Option<Ts>,
+    )> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.id, t.due_at, t.alarm_at, t.rrule, t.rrule_until,
+                COALESCE(r.due_at, CASE WHEN r.id IS NULL THEN t.due_at END)
+         FROM todos t
+         JOIN users u ON u.id = t.owner_id AND u.org_id = t.org_id
+         LEFT JOIN todos r ON r.id = COALESCE(t.parent_todo_id, t.id) AND r.org_id = t.org_id
+         WHERE t.id = ANY($1)
+           AND t.alarm_at <= now() AND t.alarm_sent_at IS NULL AND t.status = 'PENDING'
+           AND {ACTIVE_OWNER}
+         FOR UPDATE OF t SKIP LOCKED"
+    )))
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(locked.len());
+    for (c, next_alarm) in planned {
+        // Solo las que siguen bloqueadas por nosotros y sin cambios desde el cálculo.
+        let unchanged = locked
+            .iter()
+            .any(|(id, due, alarm, rule, until, root_due)| {
+                *id == c.id
+                    && *due == c.due_at
+                    && *alarm == c.alarm_at
+                    && *rule == c.rrule
+                    && *until == c.rrule_until
+                    && *root_due == c.root_due_at
+            });
+        if !unchanged {
+            continue;
         }
         match next_alarm {
             Some(next) => {
                 sqlx::query("UPDATE todos SET alarm_at = $2, alarm_sent_at = NULL WHERE id = $1")
-                    .bind(&id)
+                    .bind(&c.id)
                     .bind(next)
                     .execute(&mut *tx)
                     .await?;
             }
             None => {
                 sqlx::query("UPDATE todos SET alarm_sent_at = now() WHERE id = $1")
-                    .bind(&id)
+                    .bind(&c.id)
                     .execute(&mut *tx)
                     .await?;
             }
         }
         activity::record_system(
-            &mut tx,
-            &org_id,
+            &mut *tx,
+            &c.org_id,
             Entry {
                 entity_type: "todo",
-                entity_id: &id,
+                entity_id: &c.id,
                 action: "alarm_sent",
-                before: Some(json!({ "alarmAt": alarm_at })),
+                before: Some(json!({ "alarmAt": c.alarm_at })),
                 after: Some(json!({ "nextAlarmAt": next_alarm })),
                 reason: None,
             },
         )
         .await?;
-        let subs: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = $1 ORDER BY last_seen_at DESC LIMIT 20",
-        )
-        .bind(&owner_id)
+        let subs: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.endpoint, s.p256dh, s.auth FROM push_subscriptions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.user_id = $1 AND {ACTIVE_OWNER}
+             ORDER BY s.last_seen_at DESC LIMIT 20"
+        )))
+        .bind(&c.owner_id)
         .fetch_all(&mut *tx)
         .await?;
         out.push(Due {
-            todo_id: id,
-            title,
-            description,
+            todo_id: c.id,
+            title: c.title,
+            description: c.description,
             subs,
         });
     }
-    tx.commit().await?;
     Ok(out)
 }
 
@@ -308,7 +358,6 @@ enum SendOutcome {
 }
 
 async fn send(
-    state: &AppState,
     vapid: &VapidKeys,
     endpoint: &str,
     p256dh: &str,
@@ -335,8 +384,8 @@ async fn send(
     let Ok(authorization) = vapid.authorization(&url, jiff::Timestamp::now().as_second()) else {
         return SendOutcome::Gone;
     };
-    let resp = state
-        .http
+    // Cliente propio sin redirecciones (no se usa `state.http`).
+    let resp = webpush::push_client()
         .post(url)
         .header("Authorization", authorization)
         .header("Content-Encoding", "aes128gcm")

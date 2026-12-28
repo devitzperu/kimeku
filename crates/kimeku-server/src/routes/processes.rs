@@ -22,6 +22,7 @@ use utoipa_axum::routes;
 use crate::activity::{self, Entry};
 use crate::attachments::{self, AttachmentView, Parent};
 use crate::auth::Auth;
+use crate::domain::flows::store::finish_tx;
 use crate::domain::processes::diff::{FieldChange, before_after, field_diff};
 use crate::domain::processes::steps::{self, ProcessStep};
 use crate::domain::processes::{
@@ -43,6 +44,10 @@ pub const MAX_PATH: usize = 500;
 pub const MAX_CODE_DESCRIPTION: usize = 2_000;
 pub const MAX_REORDER: usize = 500;
 pub const MAX_QUERY: usize = 200;
+/// Máximo de procesos que devuelve la lista (con `truncated` si hay más).
+pub const MAX_LIST: usize = 5_000;
+/// Máximo de procesos (el propio y descendientes) en la línea de tiempo con `includeChildren`.
+pub const MAX_TIMELINE_PROCESSES: usize = 500;
 
 const ENTITY: &str = "process";
 /// Entidad de las entradas `reordered` de la raíz del árbol (id = organización).
@@ -91,6 +96,8 @@ pub struct ProcessListItem {
 pub struct ProcessList {
     /// Ordenados por padre y posición.
     pub items: Vec<ProcessListItem>,
+    /// `true` si la organización tiene más procesos de los que se devuelven (máx. 5000).
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
@@ -375,6 +382,41 @@ fn ensure_internal(p: &Principal) -> Result<(), AppError> {
         return Err(AppError::Forbidden);
     }
     Ok(())
+}
+
+/// Autoriza `action` sobre el proceso **sin tomar bloqueos** (404 si no es visible, 403 si
+/// no tiene permiso). Se usa antes de bloquear, y se repite ya con el bloqueo tomado.
+async fn preauthorize(
+    state: &AppState,
+    p: &Principal,
+    id: &str,
+    action: Action,
+) -> Result<(), AppError> {
+    let mut conn = state.pool.acquire().await?;
+    let info = visible_info(&mut conn, p, id).await?;
+    can(p, action, &Resource::Process(info))?;
+    Ok(())
+}
+
+/// ¿Puede `p` leer una versión cuya instantánea tenía `snap_area_ids`? Además de las reglas
+/// actuales (ya comprobadas), debe poder verla con las áreas que tenía entonces (ADMIN
+/// siempre puede).
+fn snapshot_readable(p: &Principal, info: &ProcessInfo, snap_area_ids: &[String]) -> bool {
+    let then = ProcessInfo {
+        area_ids: snap_area_ids.to_vec(),
+        ..info.clone()
+    };
+    can(p, Action::Read, &Resource::Process(then)).is_ok()
+}
+
+/// Áreas registradas en un `before`/`after` de la línea de tiempo (si las hay).
+fn logged_area_ids(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let arr = v?.get("areaIds")?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// Bloquea la fila del proceso (de la organización) hasta el fin de la transacción.
@@ -757,14 +799,18 @@ async fn load_detail(
     if is_client {
         clients.retain(|c| Some(&c.id) == p.client_id.as_ref());
     }
-    let tags: Vec<TagRef> = sqlx::query_as(
-        "SELECT t.id, t.name, t.color FROM process_tags pt JOIN tags t ON t.id = pt.tag_id
-         WHERE pt.process_id = $1 AND t.org_id = $2 ORDER BY t.name",
-    )
-    .bind(id)
-    .bind(&p.org_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let tags: Vec<TagRef> = if is_client {
+        vec![]
+    } else {
+        sqlx::query_as(
+            "SELECT t.id, t.name, t.color FROM process_tags pt JOIN tags t ON t.id = pt.tag_id
+             WHERE pt.process_id = $1 AND t.org_id = $2 ORDER BY t.name",
+        )
+        .bind(id)
+        .bind(&p.org_id)
+        .fetch_all(&mut *conn)
+        .await?
+    };
     let code_blocks: Vec<CodeBlockView> = if is_client {
         vec![]
     } else {
@@ -828,11 +874,19 @@ async fn load_detail(
         row.3.is_some() && breadcrumbs.last().map(|b| Some(&b.id) == row.3.as_ref()) == Some(true);
 
     let hide_authors = is_client;
+    let mut steps: Vec<ProcessStep> = serde_json::from_value(row.2).unwrap_or_default();
+    if is_client {
+        // Responsables internos: no se muestran al cliente.
+        for s in &mut steps {
+            s.responsible_user_id = None;
+            s.responsible_role = None;
+        }
+    }
     Ok(ProcessDetail {
         id: id.to_owned(),
         title: row.0,
         description: row.1,
-        steps: serde_json::from_value(row.2).unwrap_or_default(),
+        steps,
         parent_id: if parent_visible { row.3 } else { None },
         position: row.4,
         version: row.5,
@@ -889,13 +943,18 @@ async fn list_processes(
           FROM processes p
           WHERE p.org_id = $1
             AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM process_clients pc WHERE pc.process_id = p.id AND pc.client_id = $2))
-          ORDER BY p.parent_id NULLS FIRST, p.position, p.created_at, p.id"
+          ORDER BY p.parent_id NULLS FIRST, p.position, p.created_at, p.id
+          LIMIT $4"
     ))
     .bind(&p.org_id)
     .bind(&client_filter)
     .bind(&pattern)
+    .bind(MAX_LIST as i64 + 1)
     .fetch_all(&mut *conn)
     .await?;
+    let mut rows = rows;
+    let truncated = rows.len() > MAX_LIST;
+    rows.truncate(MAX_LIST);
     let visible: Vec<ProcRow> = rows.into_iter().filter(|r| r.readable(&p)).collect();
     let ids: HashSet<String> = visible.iter().map(|r| r.id.clone()).collect();
     let is_client = p.role == Role::Client;
@@ -915,10 +974,10 @@ async fn list_processes(
             position: r.position,
             version: r.version,
             updated_at: r.updated_at,
-            tag_ids: r.tag_ids,
+            tag_ids: if is_client { vec![] } else { r.tag_ids },
         })
         .collect();
-    Ok(Json(ProcessList { items }))
+    Ok(Json(ProcessList { items, truncated }))
 }
 
 /// Detalle de un proceso visible.
@@ -1081,46 +1140,69 @@ async fn update_process(
         detach: id_list(&body.detach_file_ids, "detachFileIds")?,
     };
 
+    preauthorize(&state, &p, &id, Action::Update).await?;
     let mut tx = state.pool.begin().await?;
-    lock_row(&mut tx, &p.org_id, &id).await?;
-    let info = visible_info(&mut tx, &p, &id).await?;
-    can(&p, Action::Update, &Resource::Process(info))?;
-    let (before, version) = load_snapshot(&mut tx, &p.org_id, &id).await?;
-    if body.expected_version.is_some_and(|v| v != version) {
+    match update_in_tx(
+        &mut tx,
+        &p,
+        &id,
+        &change,
+        body.expected_version,
+        note.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(detail)) => {
+            tx.commit().await?;
+            Ok(Json(detail))
+        }
+        Ok(None) => {
+            // Nada cambió: sin versión nueva ni actividad.
+            tx.rollback().await?;
+            let mut conn = state.pool.acquire().await?;
+            let info = visible_info(&mut conn, &p, &id).await?;
+            Ok(Json(load_detail(&mut conn, &p, &id, &info).await?))
+        }
+        Err(e) => {
+            if let Err(re) = tx.rollback().await {
+                tracing::warn!(error = ?re, "no se pudo deshacer la transacción");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Cuerpo transaccional de la edición. `None` si el contenido no cambió (hay que deshacer).
+async fn update_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    change: &ContentChange,
+    expected_version: Option<i32>,
+    note: Option<&str>,
+) -> Result<Option<ProcessDetail>, AppError> {
+    lock_row(tx, &p.org_id, id).await?;
+    let info = visible_info(tx, p, id).await?;
+    can(p, Action::Update, &Resource::Process(info))?;
+    let (before, version) = load_snapshot(tx, &p.org_id, id).await?;
+    if expected_version.is_some_and(|v| v != version) {
         return Err(AppError::Conflict(format!(
             "el proceso cambió (versión actual {version}); recarga y vuelve a intentar"
         )));
     }
-    check_refs(&mut tx, &p.org_id, &change).await?;
-    apply_content(&mut tx, &p, &id, &change).await?;
-    let (after, _) = load_snapshot(&mut tx, &p.org_id, &id).await?;
+    check_refs(tx, &p.org_id, change).await?;
+    apply_content(tx, p, id, change).await?;
+    let (after, _) = load_snapshot(tx, &p.org_id, id).await?;
     if after.content_value() == before.content_value() {
-        // Nada cambió: sin versión nueva ni actividad.
-        tx.rollback().await?;
-        let mut conn = state.pool.acquire().await?;
-        let info = visible_info(&mut conn, &p, &id).await?;
-        return Ok(Json(load_detail(&mut conn, &p, &id, &info).await?));
+        return Ok(None);
     }
-    commit_version(
-        &mut tx,
-        &p,
-        &id,
-        version,
-        &before,
-        &after,
-        "updated",
-        note.as_deref(),
-        None,
-    )
-    .await?;
+    commit_version(tx, p, id, version, &before, &after, "updated", note, None).await?;
     // Se devuelve el detalle aunque el cambio (p. ej. de áreas) lo deje fuera de la
     // vista de quien edita: tenía permiso al hacerlo.
-    let info = load_info(&mut tx, &p.org_id, &id)
+    let info = load_info(tx, &p.org_id, id)
         .await?
         .ok_or(AppError::NotFound)?;
-    let detail = load_detail(&mut tx, &p, &id, &info).await?;
-    tx.commit().await?;
-    Ok(Json(detail))
+    Ok(Some(load_detail(tx, p, id, &info).await?))
 }
 
 /// Mueve un proceso a otro padre y/o posición (trazado como `moved`).
@@ -1148,14 +1230,25 @@ async fn move_process(
     if body.parent_id.as_deref() == Some(id.as_str()) {
         return Err(map_cycle_msg());
     }
+    preauthorize(&state, &p, &id, Action::Move).await?;
     let mut tx = state.pool.begin().await?;
-    lock_tree(&mut tx, &p.org_id).await?;
-    lock_row(&mut tx, &p.org_id, &id).await?;
-    let info = visible_info(&mut tx, &p, &id).await?;
-    can(&p, Action::Move, &Resource::Process(info))?;
+    let r = move_in_tx(&mut tx, &p, id, body).await;
+    Ok(Json(finish_tx(tx, r).await?))
+}
+
+async fn move_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: String,
+    body: MoveProcess,
+) -> Result<MoveResult, AppError> {
+    lock_tree(tx, &p.org_id).await?;
+    lock_row(tx, &p.org_id, &id).await?;
+    let info = visible_info(tx, p, &id).await?;
+    can(p, Action::Move, &Resource::Process(info))?;
     if let Some(pid) = &body.parent_id {
-        let parent = visible_info(&mut tx, &p, pid).await?;
-        can(&p, Action::Create, &Resource::Process(parent))?;
+        let parent = visible_info(tx, p, pid).await?;
+        can(p, Action::Create, &Resource::Process(parent))?;
     }
     let (old_parent, old_pos): (Option<String>, i32) =
         sqlx::query_as("SELECT parent_id, position FROM processes WHERE id = $1 AND org_id = $2")
@@ -1163,12 +1256,12 @@ async fn move_process(
             .bind(&p.org_id)
             .fetch_one(&mut *tx)
             .await?;
-    let old_siblings = children_ids(&mut tx, &p.org_id, old_parent.as_deref()).await?;
+    let old_siblings = children_ids(tx, &p.org_id, old_parent.as_deref()).await?;
     let same_parent = old_parent == body.parent_id;
     let mut new_siblings = if same_parent {
         old_siblings.clone()
     } else {
-        children_ids(&mut tx, &p.org_id, body.parent_id.as_deref()).await?
+        children_ids(tx, &p.org_id, body.parent_id.as_deref()).await?
     };
     new_siblings.retain(|s| s != &id);
     let idx = body
@@ -1178,12 +1271,11 @@ async fn move_process(
     new_siblings.insert(idx, id.clone());
     let old_idx = old_siblings.iter().position(|s| s == &id).unwrap_or(0);
     if same_parent && old_idx == idx && old_pos == idx as i32 {
-        tx.rollback().await?;
-        return Ok(Json(MoveResult {
+        return Ok(MoveResult {
             id,
             parent_id: body.parent_id,
             position: old_pos,
-        }));
+        });
     }
     if !same_parent {
         sqlx::query(
@@ -1197,12 +1289,12 @@ async fn move_process(
         .await
         .map_err(map_cycle)?;
         let remaining: Vec<String> = old_siblings.into_iter().filter(|s| s != &id).collect();
-        write_positions(&mut tx, &p.org_id, &remaining).await?;
+        write_positions(tx, &p.org_id, &remaining).await?;
     }
-    write_positions(&mut tx, &p.org_id, &new_siblings).await?;
+    write_positions(tx, &p.org_id, &new_siblings).await?;
     activity::record(
-        &mut tx,
-        &p,
+        tx,
+        p,
         Entry {
             entity_type: ENTITY,
             entity_id: &id,
@@ -1213,12 +1305,11 @@ async fn move_process(
         },
     )
     .await?;
-    tx.commit().await?;
-    Ok(Json(MoveResult {
+    Ok(MoveResult {
         id,
         parent_id: body.parent_id,
         position: idx as i32,
-    }))
+    })
 }
 
 fn map_cycle_msg() -> AppError {
@@ -1386,24 +1477,31 @@ async fn delete_process(
     Auth(p): Auth,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
+    preauthorize(&state, &p, &id, Action::Delete).await?;
     let mut tx = state.pool.begin().await?;
-    lock_tree(&mut tx, &p.org_id).await?;
-    lock_row(&mut tx, &p.org_id, &id).await?;
-    let info = visible_info(&mut tx, &p, &id).await?;
-    can(&p, Action::Delete, &Resource::Process(info))?;
-    let ids = subtree_ids(&mut tx, &p.org_id, &id).await?;
+    let r = delete_in_tx(&mut tx, &p, &id).await;
+    finish_tx(tx, r).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_in_tx(tx: &mut PgConnection, p: &Principal, id: &str) -> Result<(), AppError> {
+    lock_tree(tx, &p.org_id).await?;
+    lock_row(tx, &p.org_id, id).await?;
+    let info = visible_info(tx, p, id).await?;
+    can(p, Action::Delete, &Resource::Process(info))?;
+    let ids = subtree_ids(tx, &p.org_id, id).await?;
     let mut parent_of_root = None;
     for pid in &ids {
-        let (snap, version) = load_snapshot(&mut tx, &p.org_id, pid).await?;
-        let reason = (pid != &id).then(|| format!("eliminado junto con su ancestro {id}"));
+        let (snap, version) = load_snapshot(tx, &p.org_id, pid).await?;
+        let reason = (pid != id).then(|| format!("eliminado junto con su ancestro {id}"));
         let mut before = snap.to_value();
         before["version"] = json!(version);
-        if pid == &id {
+        if pid == id {
             parent_of_root = snap.parent_id.clone();
         }
         activity::record(
-            &mut tx,
-            &p,
+            tx,
+            p,
             Entry {
                 entity_type: ENTITY,
                 entity_id: pid,
@@ -1424,7 +1522,7 @@ async fn delete_process(
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM processes WHERE id = $1 AND org_id = $2")
-        .bind(&id)
+        .bind(id)
         .bind(&p.org_id)
         .execute(&mut *tx)
         .await
@@ -1434,10 +1532,9 @@ async fn delete_process(
             ),
             other => other,
         })?;
-    let siblings = children_ids(&mut tx, &p.org_id, parent_of_root.as_deref()).await?;
-    write_positions(&mut tx, &p.org_id, &siblings).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    let siblings = children_ids(tx, &p.org_id, parent_of_root.as_deref()).await?;
+    write_positions(tx, &p.org_id, &siblings).await?;
+    Ok(())
 }
 
 /// Versiones anteriores de un proceso (usuarios internos).
@@ -1459,7 +1556,7 @@ async fn list_versions(
     Path(id): Path<String>,
 ) -> AppResult<Json<VersionList>> {
     let mut conn = state.pool.acquire().await?;
-    visible_info(&mut conn, &p, &id).await?;
+    let info = visible_info(&mut conn, &p, &id).await?;
     ensure_internal(&p)?;
     let current_version: i32 =
         sqlx::query_scalar("SELECT version FROM processes WHERE id = $1 AND org_id = $2")
@@ -1467,10 +1564,21 @@ async fn list_versions(
             .bind(&p.org_id)
             .fetch_one(&mut *conn)
             .await?;
-    let items: Vec<VersionSummary> = sqlx::query_as(concat!(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Vec<String>,
+    )> = sqlx::query_as(concat!(
         "SELECT v.version, v.note, v.edited_by, u.name AS edited_by_name, ",
         rfc3339!("v.created_at"),
-        " AS created_at
+        " AS created_at,
+         CASE WHEN jsonb_typeof(v.data->'areaIds') = 'array'
+              THEN ARRAY(SELECT jsonb_array_elements_text(v.data->'areaIds'))
+              ELSE '{}'::text[] END AS area_ids
          FROM process_versions v LEFT JOIN users u ON u.id = v.edited_by AND u.org_id = $2
          WHERE v.process_id = $1 ORDER BY v.version DESC LIMIT 1000"
     ))
@@ -1478,18 +1586,35 @@ async fn list_versions(
     .bind(&p.org_id)
     .fetch_all(&mut *conn)
     .await?;
+    // Solo las versiones que también serían visibles con las áreas que tenían entonces.
+    let items = rows
+        .into_iter()
+        .filter(|r| snapshot_readable(&p, &info, &r.5))
+        .map(
+            |(version, note, edited_by, edited_by_name, created_at, _)| VersionSummary {
+                version,
+                note,
+                edited_by,
+                edited_by_name,
+                created_at,
+            },
+        )
+        .collect();
     Ok(Json(VersionList {
         current_version,
         items,
     }))
 }
 
-/// Resuelve la instantánea de la versión `v` (la vigente o una guardada).
+/// Resuelve la instantánea de la versión `v` (la vigente o una guardada). `info` = datos de
+/// pertenencia actuales (ya autorizados): una versión guardada exige además que `p` pudiera
+/// verla con las áreas de su instantánea (404 si no).
 async fn resolve_version(
     conn: &mut PgConnection,
     p: &Principal,
     id: &str,
     v: i32,
+    info: &ProcessInfo,
 ) -> Result<VersionDetail, AppError> {
     let (snap, current) = load_snapshot(conn, &p.org_id, id).await?;
     if v == current {
@@ -1514,6 +1639,9 @@ async fn resolve_version(
     .ok_or(AppError::NotFound)?;
     let data: ProcessSnapshot = serde_json::from_value(row.0)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("instantánea ilegible: {e}")))?;
+    if !snapshot_readable(p, info, &data.area_ids) {
+        return Err(AppError::NotFound);
+    }
     Ok(VersionDetail {
         version: v,
         current: false,
@@ -1543,9 +1671,9 @@ async fn get_version(
     Path((id, v)): Path<(String, i32)>,
 ) -> AppResult<Json<VersionDetail>> {
     let mut conn = state.pool.acquire().await?;
-    visible_info(&mut conn, &p, &id).await?;
+    let info = visible_info(&mut conn, &p, &id).await?;
     ensure_internal(&p)?;
-    Ok(Json(resolve_version(&mut conn, &p, &id, v).await?))
+    Ok(Json(resolve_version(&mut conn, &p, &id, v, &info).await?))
 }
 
 /// Diferencias por campo entre dos versiones (diff por líneas en los textos).
@@ -1567,10 +1695,10 @@ async fn diff_versions(
     Path((id, a, b)): Path<(String, i32, i32)>,
 ) -> AppResult<Json<VersionDiff>> {
     let mut conn = state.pool.acquire().await?;
-    visible_info(&mut conn, &p, &id).await?;
+    let info = visible_info(&mut conn, &p, &id).await?;
     ensure_internal(&p)?;
-    let va = resolve_version(&mut conn, &p, &id, a).await?;
-    let vb = resolve_version(&mut conn, &p, &id, b).await?;
+    let va = resolve_version(&mut conn, &p, &id, a, &info).await?;
+    let vb = resolve_version(&mut conn, &p, &id, b, &info).await?;
     Ok(Json(VersionDiff {
         from: a,
         to: b,
@@ -1599,22 +1727,33 @@ async fn restore_version(
     Path((id, v)): Path<(String, i32)>,
 ) -> AppResult<Json<ProcessDetail>> {
     ensure_internal(&p)?;
+    preauthorize(&state, &p, &id, Action::Update).await?;
     let mut tx = state.pool.begin().await?;
-    lock_row(&mut tx, &p.org_id, &id).await?;
-    let info = visible_info(&mut tx, &p, &id).await?;
-    can(&p, Action::Update, &Resource::Process(info))?;
-    let target = resolve_version(&mut tx, &p, &id, v).await?;
+    let r = restore_in_tx(&mut tx, &p, &id, v).await;
+    Ok(Json(finish_tx(tx, r).await?))
+}
+
+async fn restore_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    v: i32,
+) -> Result<ProcessDetail, AppError> {
+    lock_row(tx, &p.org_id, id).await?;
+    let info = visible_info(tx, p, id).await?;
+    can(p, Action::Update, &Resource::Process(info.clone()))?;
+    let target = resolve_version(tx, p, id, v, &info).await?;
     if target.current {
         return Err(AppError::bad_request("esa es la versión vigente"));
     }
-    let (before, version) = load_snapshot(&mut tx, &p.org_id, &id).await?;
+    let (before, version) = load_snapshot(tx, &p.org_id, id).await?;
     let old = target.data;
     // Solo referencias que siguen existiendo en la organización.
-    let area_ids = filter_in_org(&mut tx, &p.org_id, OrgTable::Areas, &old.area_ids).await?;
-    let client_ids = filter_in_org(&mut tx, &p.org_id, OrgTable::Clients, &old.client_ids).await?;
-    let tag_ids = filter_in_org(&mut tx, &p.org_id, OrgTable::Tags, &old.tag_ids).await?;
+    let area_ids = filter_in_org(tx, &p.org_id, OrgTable::Areas, &old.area_ids).await?;
+    let client_ids = filter_in_org(tx, &p.org_id, OrgTable::Clients, &old.client_ids).await?;
+    let tag_ids = filter_in_org(tx, &p.org_id, OrgTable::Tags, &old.tag_ids).await?;
     let users: HashSet<String> = filter_in_org(
-        &mut tx,
+        tx,
         &p.org_id,
         OrgTable::InternalUsers,
         &steps::responsible_user_ids(&old.steps),
@@ -1664,13 +1803,13 @@ async fn restore_version(
         attach: vec![],
         detach: vec![],
     };
-    apply_content(&mut tx, &p, &id, &change).await?;
-    let (after, _) = load_snapshot(&mut tx, &p.org_id, &id).await?;
+    apply_content(tx, p, id, &change).await?;
+    let (after, _) = load_snapshot(tx, &p.org_id, id).await?;
     let note = format!("restaurada la versión {v}");
     commit_version(
-        &mut tx,
-        &p,
-        &id,
+        tx,
+        p,
+        id,
         version,
         &before,
         &after,
@@ -1679,12 +1818,10 @@ async fn restore_version(
         Some(json!({ "restoredFrom": v })),
     )
     .await?;
-    let info = load_info(&mut tx, &p.org_id, &id)
+    let info = load_info(tx, &p.org_id, id)
         .await?
         .ok_or(AppError::NotFound)?;
-    let detail = load_detail(&mut tx, &p, &id, &info).await?;
-    tx.commit().await?;
-    Ok(Json(detail))
+    load_detail(tx, p, id, &info).await
 }
 
 /// Línea de tiempo del proceso (y opcionalmente de sus descendientes visibles).
@@ -1707,27 +1844,52 @@ async fn process_activity(
     Query(q): Query<TimelineQuery>,
 ) -> AppResult<Json<ActivityPage>> {
     let mut conn = state.pool.acquire().await?;
-    visible_info(&mut conn, &p, &id).await?;
+    let info = visible_info(&mut conn, &p, &id).await?;
     ensure_internal(&p)?;
     let ids = if q.include_children {
-        let all = subtree_ids(&mut conn, &p.org_id, &id).await?;
-        let mut visible = Vec::with_capacity(all.len());
-        for pid in all {
-            if pid == id {
-                visible.push(pid);
-                continue;
-            }
-            if let Some(info) = load_info(&mut conn, &p.org_id, &pid).await?
-                && can(&p, Action::Read, &Resource::Process(info)).is_ok()
-            {
-                visible.push(pid);
-            }
-        }
-        visible
+        // Una sola consulta (subárbol con datos de pertenencia, los más cercanos primero y
+        // como mucho MAX_TIMELINE_PROCESSES) y filtro de visibilidad en memoria.
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, Option<String>, Vec<String>, Vec<String>)> = sqlx::query_as(
+            "WITH RECURSIVE t(id, depth) AS (
+                 SELECT id, 0 FROM processes WHERE id = $1 AND org_id = $2
+                 UNION ALL
+                 SELECT p.id, t.depth + 1 FROM processes p JOIN t ON p.parent_id = t.id
+                 WHERE p.org_id = $2 AND t.depth < 1000
+             )
+             SELECT p.id, p.created_by,
+                    COALESCE((SELECT array_agg(area_id ORDER BY area_id) FROM process_areas WHERE process_id = p.id), '{}'),
+                    COALESCE((SELECT array_agg(client_id ORDER BY client_id) FROM process_clients WHERE process_id = p.id), '{}')
+             FROM t JOIN processes p ON p.id = t.id
+             ORDER BY t.depth, p.id
+             LIMIT $3",
+        )
+        .bind(&id)
+        .bind(&p.org_id)
+        .bind(MAX_TIMELINE_PROCESSES as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.into_iter()
+            .filter(|(pid, created_by, area_ids, client_ids)| {
+                *pid == id
+                    || can(
+                        &p,
+                        Action::Read,
+                        &Resource::Process(ProcessInfo {
+                            org_id: p.org_id.clone(),
+                            created_by: created_by.clone(),
+                            area_ids: area_ids.clone(),
+                            client_ids: client_ids.clone(),
+                        }),
+                    )
+                    .is_ok()
+            })
+            .map(|(pid, ..)| pid)
+            .collect()
     } else {
         vec![id.clone()]
     };
-    let page = crate::routes::activity::fetch(
+    let mut page = crate::routes::activity::fetch(
         &mut conn,
         Filter {
             org_id: &p.org_id,
@@ -1739,5 +1901,18 @@ async fn process_activity(
         },
     )
     .await?;
+    // Las entradas registran las áreas del momento: si con ellas `p` no habría podido ver el
+    // proceso, se ocultan los datos (antes/después y motivo) y queda solo el hecho.
+    for item in &mut page.items {
+        let hidden = [item.before.as_ref(), item.after.as_ref()]
+            .into_iter()
+            .filter_map(logged_area_ids)
+            .any(|areas| !snapshot_readable(&p, &info, &areas));
+        if hidden {
+            item.before = None;
+            item.after = None;
+            item.reason = None;
+        }
+    }
     Ok(Json(page))
 }

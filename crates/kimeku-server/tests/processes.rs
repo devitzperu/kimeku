@@ -1092,3 +1092,207 @@ async fn openapi_documents_process_routes() {
         assert!(v["paths"][path].is_object(), "falta {path}");
     }
 }
+
+#[tokio::test]
+async fn client_detail_hides_internal_step_fields_and_tags() {
+    let Some(ctx) = ctx().await else { return };
+    let admin = ctx.user("ADMIN", None).await;
+    let editor = ctx.user("EDITOR", None).await;
+    let c = ctx.client("Cliente").await;
+    let cu = ctx.user("CLIENT", Some(&c)).await;
+    let tag: String =
+        sqlx::query_scalar("INSERT INTO tags (org_id, name) VALUES ($1, 'interna') RETURNING id")
+            .bind(&ctx.org_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .unwrap();
+    let id = create(
+        &ctx,
+        &admin,
+        json!({
+            "title": "Compartido",
+            "clientIds": [c],
+            "tagIds": [tag],
+            "steps": [{"id": "s1", "title": "Paso", "kind": "manual",
+                       "responsibleRole": "Contabilidad", "responsibleUserId": editor.id}]
+        }),
+    )
+    .await;
+    let (s, v) = ctx
+        .request("GET", &format!("/api/processes/{id}"), Some(&cu), None)
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["tags"], json!([]));
+    assert_eq!(v["steps"][0]["title"], "Paso");
+    assert!(v["steps"][0].get("responsibleUserId").is_none(), "{v}");
+    assert!(v["steps"][0].get("responsibleRole").is_none(), "{v}");
+    assert!(!v.to_string().contains(&editor.id));
+    assert!(!v.to_string().contains("Contabilidad"));
+    let (_, list) = ctx.request("GET", "/api/processes", Some(&cu), None).await;
+    assert_eq!(list["truncated"], false);
+    assert_eq!(list["items"][0]["tagIds"], json!([]));
+    // Los internos siguen viéndolo todo.
+    let (_, v) = ctx
+        .request("GET", &format!("/api/processes/{id}"), Some(&editor), None)
+        .await;
+    assert_eq!(v["steps"][0]["responsibleUserId"], editor.id.as_str());
+    assert_eq!(v["tags"][0]["id"], tag.as_str());
+}
+
+#[tokio::test]
+async fn old_versions_require_visibility_under_their_own_areas() {
+    let Some(ctx) = ctx().await else { return };
+    let admin = ctx.user("ADMIN", None).await;
+    let member = ctx.user("EDITOR", None).await;
+    let secret_area = area(&ctx, "Gerencia", &[]).await;
+    let open_area = area(&ctx, "Operaciones", &[&member]).await;
+    // v1: restringido a Gerencia (member no lo ve) con contenido sensible.
+    let id = create(
+        &ctx,
+        &admin,
+        json!({"title": "Plan", "description": "salarios secretos", "areaIds": [secret_area]}),
+    )
+    .await;
+    let (s, _) = ctx
+        .request("GET", &format!("/api/processes/{id}"), Some(&member), None)
+        .await;
+    assert_eq!(s, 404);
+    // v2: se abre a Operaciones y se limpia el contenido.
+    let (s, v) = ctx
+        .request(
+            "PUT",
+            &format!("/api/processes/{id}"),
+            Some(&admin),
+            Some(json!({"description": "público", "areaIds": [open_area], "note": "nota interna"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["version"], 2);
+
+    // member ve la versión vigente, pero no la anterior (tenía otras áreas).
+    let (s, _) = ctx
+        .request("GET", &format!("/api/processes/{id}"), Some(&member), None)
+        .await;
+    assert_eq!(s, 200);
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/processes/{id}/versions"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["currentVersion"], 2);
+    assert_eq!(v["items"], json!([]), "{v}");
+    for path in [
+        format!("/api/processes/{id}/versions/1"),
+        format!("/api/processes/{id}/versions/1/diff/2"),
+        format!("/api/processes/{id}/versions/2/diff/1"),
+    ] {
+        let (s, v) = ctx.request("GET", &path, Some(&member), None).await;
+        assert_eq!(s, 404, "{path} -> {v}");
+    }
+    let (s, _) = ctx
+        .request(
+            "GET",
+            &format!("/api/processes/{id}/versions/2"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, v) = ctx
+        .request(
+            "POST",
+            &format!("/api/processes/{id}/versions/1/restore"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(s, 404, "{v}");
+    // La línea de tiempo no muestra los datos de entonces.
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/processes/{id}/activity"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert!(!v["items"].as_array().unwrap().is_empty());
+    assert!(!v.to_string().contains("salarios secretos"), "{v}");
+    assert!(!v.to_string().contains(&secret_area), "{v}");
+
+    // ADMIN lo ve todo.
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/processes/{id}/versions/1"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["data"]["description"], "salarios secretos");
+    let (_, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/processes/{id}/activity"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert!(v.to_string().contains("salarios secretos"));
+}
+
+#[tokio::test]
+async fn unauthorized_process_writes_do_not_wait_for_row_locks() {
+    let Some(ctx) = ctx().await else { return };
+    let admin = ctx.user("ADMIN", None).await;
+    let viewer = ctx.user("VIEWER", None).await;
+    let editor = ctx.user("EDITOR", None).await;
+    let id = create(&ctx, &admin, json!({"title": "Bloqueado"})).await;
+    ctx.request(
+        "PUT",
+        &format!("/api/processes/{id}"),
+        Some(&admin),
+        Some(json!({"title": "Bloqueado v2"})),
+    )
+    .await;
+    let mut hold = ctx.state.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM processes WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(3);
+    for (u, method, path, body) in [
+        (
+            &viewer,
+            "PUT",
+            format!("/api/processes/{id}"),
+            Some(json!({"title": "x"})),
+        ),
+        (
+            &viewer,
+            "POST",
+            format!("/api/processes/{id}/move"),
+            Some(json!({"parentId": null})),
+        ),
+        (
+            &viewer,
+            "POST",
+            format!("/api/processes/{id}/versions/1/restore"),
+            None,
+        ),
+        (&editor, "DELETE", format!("/api/processes/{id}"), None),
+    ] {
+        let r = tokio::time::timeout(wait, ctx.request(method, &path, Some(u), body))
+            .await
+            .expect("no debe esperar al bloqueo");
+        assert_eq!(r.0, 403, "{method} {path}");
+    }
+    hold.rollback().await.unwrap();
+}

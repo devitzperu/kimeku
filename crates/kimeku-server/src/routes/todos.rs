@@ -22,6 +22,7 @@ use utoipa_axum::routes;
 
 use crate::activity::{self, Entry};
 use crate::auth::Auth;
+use crate::domain::flows::store::finish_tx;
 use crate::domain::portal;
 use crate::domain::search::process_visible_internal_sql;
 use crate::domain::todos::hierarchy;
@@ -407,7 +408,23 @@ async fn load_row(
 }
 
 /// Carga la actividad y decide con `can`. No visible → 404; visible sin permiso → 403.
+///
+/// Con `for_update`, primero se autoriza **sin bloquear** (quien no tiene permiso no llega a
+/// tomar el bloqueo de la fila) y luego se bloquea y se vuelve a comprobar.
 async fn authorize(
+    conn: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    action: Action,
+    for_update: bool,
+) -> AppResult<TodoRow> {
+    if for_update {
+        authorize_once(conn, p, id, action, false).await?;
+    }
+    authorize_once(conn, p, id, action, for_update).await
+}
+
+async fn authorize_once(
     conn: &mut PgConnection,
     p: &Principal,
     id: &str,
@@ -516,6 +533,16 @@ fn norm_rrule(r: Option<String>) -> AppResult<Option<String>> {
     Ok(Some(r.to_string()))
 }
 
+/// Fechas admitidas: 1970-01-01 ..= 2100-12-31 (UTC).
+fn check_date_range(name: &str, v: Option<Ts>) -> AppResult<()> {
+    if v.is_some_and(|t| !recurrence::in_range(t.0)) {
+        return Err(AppError::bad_request(format!(
+            "{name}: fecha fuera del rango admitido (1970-01-01 a 2100-12-31)"
+        )));
+    }
+    Ok(())
+}
+
 impl Fields {
     fn finalize(mut self) -> AppResult<Self> {
         if !(0..=2).contains(&self.priority) {
@@ -532,6 +559,13 @@ impl Fields {
         }
         if self.rrule.is_none() {
             self.rrule_until = None;
+        }
+        for (name, v) in [
+            ("dueAt", self.due_at),
+            ("alarmAt", self.alarm_at),
+            ("rruleUntil", self.rrule_until),
+        ] {
+            check_date_range(name, v)?;
         }
         Ok(self)
     }
@@ -909,6 +943,7 @@ async fn quick_add(
         },
     )?;
     require_internal(&p)?;
+    check_date_range("dueAt", input.due_at)?;
     let f = Fields {
         title: norm_title(&input.title)?,
         description: None,
@@ -1035,10 +1070,20 @@ async fn save(
     change: impl FnOnce(Fields) -> AppResult<(Fields, Option<Vec<String>>)>,
 ) -> AppResult<TodoView> {
     let mut tx = state.pool.begin().await?;
-    let row = authorize(&mut tx, p, id, Action::Update, true).await?;
+    let r = save_in_tx(&mut tx, p, id, change).await;
+    finish_tx(tx, r).await
+}
+
+async fn save_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    change: impl FnOnce(Fields) -> AppResult<(Fields, Option<Vec<String>>)>,
+) -> AppResult<TodoView> {
+    let row = authorize(tx, p, id, Action::Update, true).await?;
     let prev = Fields::from_row(&row);
     let (f, tag_ids) = change(prev.clone())?;
-    let tags = validate_refs(&mut tx, p, &f, Some(&prev), tag_ids.as_deref()).await?;
+    let tags = validate_refs(tx, p, &f, Some(&prev), tag_ids.as_deref()).await?;
     let reset_alarm = f.alarm_changed(&prev);
     sqlx::query(
         "UPDATE todos SET title = $3, description = $4, priority = $5, due_at = $6, alarm_at = $7,
@@ -1062,9 +1107,9 @@ async fn save(
     .execute(&mut *tx)
     .await?;
     if let Some(tags) = &tags {
-        replace_tags(&mut tx, id, tags).await?;
+        replace_tags(tx, id, tags).await?;
     }
-    let after = load_row(&mut tx, &p.org_id, id, false)
+    let after = load_row(tx, &p.org_id, id, false)
         .await?
         .ok_or(AppError::NotFound)?;
     let mut after_snap = after.snapshot();
@@ -1072,7 +1117,7 @@ async fn save(
         after_snap["tagIds"] = json!(tags);
     }
     activity::record(
-        &mut tx,
+        tx,
         p,
         Entry {
             entity_type: "todo",
@@ -1085,16 +1130,14 @@ async fn save(
     )
     .await?;
     portal::notify_visibility_change(
-        &mut tx,
+        tx,
         &p.org_id,
         id,
         row.portal_client(),
         after.portal_client(),
     )
     .await?;
-    let view = fetch_view(&mut tx, p, id).await?;
-    tx.commit().await?;
-    Ok(view)
+    fetch_view(tx, p, id).await
 }
 
 /// Reemplaza todos los campos de una actividad (solo el dueño).
@@ -1143,13 +1186,19 @@ async fn delete_todo(
 ) -> AppResult<StatusCode> {
     require_internal(&p)?;
     let mut tx = state.pool.begin().await?;
-    let row = authorize(&mut tx, &p, &id, Action::Delete, true).await?;
+    let r = delete_in_tx(&mut tx, &p, &id).await;
+    finish_tx(tx, r).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_in_tx(tx: &mut PgConnection, p: &Principal, id: &str) -> AppResult<()> {
+    let row = authorize(tx, p, id, Action::Delete, true).await?;
     // Promover la primera ocurrencia a raíz de la serie.
     let new_root: Option<String> = sqlx::query_scalar(
         "SELECT id FROM todos WHERE parent_todo_id = $1 AND org_id = $2
          ORDER BY due_at ASC NULLS LAST, created_at, id LIMIT 1",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&p.org_id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -1159,22 +1208,22 @@ async fn delete_todo(
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE todos SET parent_todo_id = $2 WHERE parent_todo_id = $1")
-            .bind(&id)
+            .bind(id)
             .bind(nr)
             .execute(&mut *tx)
             .await?;
     }
     sqlx::query("DELETE FROM todos WHERE id = $1 AND org_id = $2")
-        .bind(&id)
+        .bind(id)
         .bind(&p.org_id)
         .execute(&mut *tx)
         .await?;
     activity::record(
-        &mut tx,
-        &p,
+        tx,
+        p,
         Entry {
             entity_type: "todo",
-            entity_id: &id,
+            entity_id: id,
             action: "deleted",
             before: Some(row.snapshot()),
             after: None,
@@ -1182,9 +1231,8 @@ async fn delete_todo(
         },
     )
     .await?;
-    portal::notify_visibility_change(&mut tx, &p.org_id, &id, row.portal_client(), None).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    portal::notify_visibility_change(tx, &p.org_id, id, row.portal_client(), None).await?;
+    Ok(())
 }
 
 /// Línea de tiempo de transiciones (dueño, superiores o ADMIN), de la más reciente a la más antigua.
@@ -1282,12 +1330,58 @@ async fn transition(
         )));
     }
 
+    // La siguiente ocurrencia (CPU, con límite de tiempo) se calcula **antes** de bloquear la
+    // fila; dentro de la transacción solo se comprueba que la serie no cambió entretanto.
+    let plan = {
+        let mut conn = state.pool.acquire().await?;
+        let pre = authorize(&mut conn, &p, &id, Action::Execute, false).await?;
+        if to == "COMPLETED" && pre.rrule.is_some() {
+            Some(plan_next_occurrence(&mut conn, &p, &pre).await?)
+        } else {
+            None
+        }
+    };
+
     let mut tx = state.pool.begin().await?;
-    let row = authorize(&mut tx, &p, &id, Action::Execute, true).await?;
-    if !from.contains(&row.status.as_str()) {
+    let r = transition_in_tx(
+        &mut tx,
+        &p,
+        &id,
+        TransitionSpec {
+            action: &action,
+            from,
+            to,
+            event,
+            verb,
+            reason: reason.as_deref(),
+        },
+        plan,
+    )
+    .await;
+    Ok(Json(finish_tx(tx, r).await?))
+}
+
+struct TransitionSpec<'a> {
+    action: &'a str,
+    from: &'a [&'a str],
+    to: &'a str,
+    event: &'a str,
+    verb: &'a str,
+    reason: Option<&'a str>,
+}
+
+async fn transition_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    t: TransitionSpec<'_>,
+    plan: Option<NextPlan>,
+) -> AppResult<TransitionResult> {
+    let row = authorize(tx, p, id, Action::Execute, true).await?;
+    if !t.from.contains(&row.status.as_str()) {
         return Err(AppError::Conflict(format!(
-            "no se puede aplicar «{action}» a una actividad en estado {}",
-            row.status
+            "no se puede aplicar «{}» a una actividad en estado {}",
+            t.action, row.status
         )));
     }
     sqlx::query(
@@ -1295,53 +1389,130 @@ async fn transition(
                 completed_at = CASE WHEN $3 = 'COMPLETED' THEN now() WHEN $3 = 'PENDING' THEN NULL ELSE completed_at END
          WHERE id = $1 AND org_id = $2",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&p.org_id)
-    .bind(to)
+    .bind(t.to)
     .execute(&mut *tx)
     .await?;
-    insert_event(&mut tx, &id, event, &p, reason.as_deref()).await?;
+    insert_event(tx, id, t.event, p, t.reason).await?;
     activity::record(
-        &mut tx,
-        &p,
+        tx,
+        p,
         Entry {
             entity_type: "todo",
-            entity_id: &id,
-            action: verb,
+            entity_id: id,
+            action: t.verb,
             before: Some(json!({ "status": row.status })),
-            after: Some(json!({ "status": to })),
-            reason: reason.as_deref(),
+            after: Some(json!({ "status": t.to })),
+            reason: t.reason,
         },
     )
     .await?;
     if let Some(client) = row.portal_client() {
-        portal::notify(
-            &mut tx,
-            &p.org_id,
-            client,
-            portal::PortalEventKind::Upsert,
-            &id,
-        )
-        .await?;
+        portal::notify(tx, &p.org_id, client, portal::PortalEventKind::Upsert, id).await?;
     }
 
     let mut next_id = None;
-    if to == "COMPLETED"
-        && let Some(rule) = row.rrule.clone()
-    {
-        next_id = create_next_occurrence(&mut tx, &p, &row, &rule).await?;
+    if t.to == "COMPLETED" && row.rrule.is_some() {
+        let plan = match plan {
+            Some(plan) if plan.matches(tx, p, &row).await? => plan,
+            _ => {
+                return Err(AppError::Conflict(
+                    "la actividad cambió mientras se completaba; vuelve a intentarlo".into(),
+                ));
+            }
+        };
+        next_id = create_next_occurrence(tx, p, &row, plan).await?;
     }
 
-    let todo = fetch_view(&mut tx, &p, &id).await?;
+    let todo = fetch_view(tx, p, id).await?;
     let next_occurrence = match next_id {
-        Some(nid) => Some(fetch_view(&mut tx, &p, &nid).await?),
+        Some(nid) => Some(fetch_view(tx, p, &nid).await?),
         None => None,
     };
-    tx.commit().await?;
-    Ok(Json(TransitionResult {
+    Ok(TransitionResult {
         todo,
         next_occurrence,
-    }))
+    })
+}
+
+/// Siguiente ocurrencia calculada sin bloqueos, con los datos de la serie que se usaron.
+struct NextPlan {
+    rrule: Option<String>,
+    rrule_until: Option<Ts>,
+    due_at: Option<Ts>,
+    parent_todo_id: Option<String>,
+    root_id: String,
+    root_due_at: Option<Ts>,
+    next: Option<Ts>,
+}
+
+impl NextPlan {
+    /// ¿Sigue valiendo el cálculo para la fila ya bloqueada?
+    async fn matches(
+        &self,
+        conn: &mut PgConnection,
+        p: &Principal,
+        row: &TodoRow,
+    ) -> AppResult<bool> {
+        if self.rrule != row.rrule
+            || self.rrule_until != row.rrule_until
+            || self.due_at != row.due_at
+            || self.parent_todo_id != row.parent_todo_id
+        {
+            return Ok(false);
+        }
+        Ok(root_series_start(conn, p, &self.root_id, row).await?.0 == self.root_due_at)
+    }
+}
+
+/// Inicio de la serie (vencimiento y creación de la raíz; si la raíz ya no existe, la fila).
+async fn root_series_start(
+    conn: &mut PgConnection,
+    p: &Principal,
+    root_id: &str,
+    row: &TodoRow,
+) -> AppResult<(Option<Ts>, Ts)> {
+    let root: Option<(Option<Ts>, Ts)> =
+        sqlx::query_as("SELECT due_at, created_at FROM todos WHERE id = $1 AND org_id = $2")
+            .bind(root_id)
+            .bind(&p.org_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(root.unwrap_or((row.due_at, row.created_at)))
+}
+
+/// Calcula (fuera de cualquier bloqueo) la siguiente ocurrencia de la serie de `row`.
+async fn plan_next_occurrence(
+    conn: &mut PgConnection,
+    p: &Principal,
+    row: &TodoRow,
+) -> AppResult<NextPlan> {
+    let root_id = row.parent_todo_id.clone().unwrap_or_else(|| row.id.clone());
+    let (dtstart, anchor) = root_series_start(conn, p, &root_id, row).await?;
+    let now = Ts::now();
+    let after = row.due_at.map_or(now, |d| d.max(now));
+    let next = match &row.rrule {
+        Some(rule) => recurrence::next_occurrence_after_bounded(
+            rule,
+            dtstart.map(|d| d.0),
+            anchor.0,
+            row.rrule_until.map(|u| u.0),
+            after.0,
+        )
+        .await
+        .map(Ts),
+        None => None,
+    };
+    Ok(NextPlan {
+        rrule: row.rrule.clone(),
+        rrule_until: row.rrule_until,
+        due_at: row.due_at,
+        parent_todo_id: row.parent_todo_id.clone(),
+        root_id,
+        root_due_at: dtstart,
+        next,
+    })
 }
 
 /// Crea la siguiente ocurrencia de una serie (parent_todo_id = raíz). Idempotente: si ya
@@ -1350,28 +1521,12 @@ async fn create_next_occurrence(
     conn: &mut PgConnection,
     p: &Principal,
     row: &TodoRow,
-    rule: &str,
+    plan: NextPlan,
 ) -> AppResult<Option<String>> {
-    let root_id = row.parent_todo_id.clone().unwrap_or_else(|| row.id.clone());
-    let root: Option<(Option<Ts>, Ts)> =
-        sqlx::query_as("SELECT due_at, created_at FROM todos WHERE id = $1 AND org_id = $2")
-            .bind(&root_id)
-            .bind(&p.org_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let (dtstart, anchor) = root.unwrap_or((row.due_at, row.created_at));
-    let now = Ts::now();
-    let after = row.due_at.map_or(now, |d| d.max(now));
-    let Some(next) = recurrence::next_occurrence_after(
-        rule,
-        dtstart.map(|d| d.0),
-        anchor.0,
-        row.rrule_until.map(|u| u.0),
-        after.0,
-    ) else {
+    let root_id = plan.root_id;
+    let Some(next) = plan.next else {
         return Ok(None);
     };
-    let next = Ts(next);
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM todos WHERE org_id = $1 AND due_at = $2
                          AND (parent_todo_id = $3 OR id = $3) AND id <> $4)",
