@@ -79,6 +79,15 @@ pub async fn run(ctx: &Ctx, mut args: SetupArgs) -> anyhow::Result<()> {
         ));
     }
     ui::ok("directorio de instalación con permisos de escritura");
+    if !system::has_tzdata() {
+        return Err(abort(
+            "no se encontró la base de zonas horarias IANA del sistema",
+            Some(
+                "Instala el paquete tzdata (Ubuntu: sudo apt install tzdata) y vuelve a ejecutar setup",
+            ),
+        ));
+    }
+    ui::ok("zonas horarias del sistema (tzdata)");
 
     // ───────────── 2. Configuración ─────────────
     step(2, "Configuración");

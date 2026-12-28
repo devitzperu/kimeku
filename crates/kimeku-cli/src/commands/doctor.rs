@@ -87,6 +87,15 @@ async fn collect(ctx: &Ctx) -> Vec<Section> {
             "Revisa el propietario y permisos del directorio",
         )),
     }
+    if system::has_tzdata() {
+        sys.push(ck_ok("tzdata", "zonas horarias IANA del sistema"));
+    } else {
+        sys.push(ck_err(
+            "tzdata",
+            "no se encontró la base de zonas horarias IANA",
+            "Instala el paquete tzdata (Ubuntu: sudo apt install tzdata)",
+        ));
+    }
     out.push(Section {
         name: "Sistema",
         checks: sys,

@@ -38,6 +38,7 @@ Kimeku es un único binario (servidor web + herramientas de administración) que
 | Sistema | **Linux** (Ubuntu es la plataforma principal). Windows y macOS no están soportados por ahora |
 | PostgreSQL | **Mínimo 18, recomendado 19**, codificación UTF-8, con las extensiones `citext`, `pg_trgm` y `unaccent` |
 | Node.js / npm | Solo para el instalador npm; el servidor no usa Node |
+| Zonas horarias | Paquete `tzdata` (base IANA del sistema; Ubuntu lo trae instalado) |
 | Opcional | `pg_dump` / `pg_restore` (para `kimeku db backup` / `restore`), systemd (para `kimeku service`) |
 
 `kimeku setup`, `kimeku doctor` y `kimeku start` validan los requisitos y **se detienen** si falta algo.
@@ -160,6 +161,8 @@ kimeku secrets reencrypt --restart
 - Autenticación por API key: cabecera `X-API-Key: kmk_<prefijo>_<secreto>` (o `Authorization: Bearer kmk_...`).
 - Webhook de flows: `POST /api/webhooks/flows/{id}` con el token en la cabecera `X-Kimeku-Webhook-Token`.
 - Disparadores cron de flows: `{"type": "cron", "config": {"expression": "0 9 * * 1-5", "timezone": "America/Lima"}}` en `triggers`; `POST /api/flows/cron-preview` devuelve las 3 próximas ejecuciones. Las zonas horarias se leen de la base IANA del sistema (paquete `tzdata`).
+- Trazabilidad: `GET /api/activity/feed` (actividad que cada persona puede ver), `GET /api/flow-executions` (todas las ejecuciones visibles), comparación y restauración de versiones de bitácora (`/api/bitacora/{id}/versions/{a}/diff/{b}`, `POST .../versions/{v}/restore`) y `POST /api/todos/{id}/start-historial` para ejecutar el proceso de una actividad.
+- Las respuestas de detalle incluyen permisos calculados en el servidor (`canEdit`, `canExecute`, `canRestore`…).
 - Salud: `/api/healthz` y `/api/readyz`.
 
 ## Seguridad
@@ -187,7 +190,7 @@ La 0.2.0 es un producto nuevo que empieza desde cero (backend en Rust, esquema S
 ## Hoja de ruta
 
 - **0.2** (en desarrollo): backend en Rust, CLI de administración, trazabilidad completa, motor de flows, frontend React nuevo y distribución por npm.
-- **1.0**: estabilización y paridad funcional con la v0.1 (sin migración de datos); imagen de contenedor.
+- **1.0**: estabilización; imagen de contenedor.
 - **1.x**: agentes guía que acompañan a cada persona en las actividades y flujos que realiza.
 
 ## Pendiente

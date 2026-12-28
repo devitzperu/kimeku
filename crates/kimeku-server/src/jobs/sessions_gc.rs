@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::AppState;
 
 /// Clave del lock asesor de esta tarea ("kimeku" + 0x01).
-pub const LOCK_KEY: i64 = 0x6b69_6d65_6b75_0001;
+pub const LOCK_KEY: i64 = 0x6b69_6d65_6b75_0002; // distinto del de alarms
 const JOB_NAME: &str = "sessions_gc";
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
 

@@ -50,6 +50,12 @@ where
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "(sin mensaje)".into());
             tracing::error!(lock_key = key, panic = %msg, "pánico en tarea programada");
+            // Liberar el lock de forma síncrona antes de cerrar: el cierre de la conexión
+            // también lo libera, pero el servidor lo hace después de que el cliente ya
+            // volvió, y otra ejecución podría encontrarlo tomado.
+            let _ = sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut *conn)
+                .await;
             close_detached(conn).await;
             return Err(anyhow::anyhow!("pánico en tarea programada: {msg}"));
         }

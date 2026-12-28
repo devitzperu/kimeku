@@ -150,6 +150,12 @@ pub fn listen_port_mismatch(public_url: &str, port: u16) -> Option<String> {
     })
 }
 
+/// ¿Está la base de zonas horarias IANA del sistema (paquete `tzdata`)?
+/// Los disparadores cron de los flows la necesitan para zonas distintas de UTC.
+pub fn has_tzdata() -> bool {
+    jiff::tz::TimeZone::get("America/Lima").is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
