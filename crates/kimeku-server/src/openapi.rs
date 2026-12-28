@@ -72,11 +72,7 @@ fn js(body: &'static [u8]) -> Response {
 pub fn docs_router(mut openapi: utoipa::openapi::OpenApi) -> Router<AppState> {
     openapi.info.version = env!("CARGO_PKG_VERSION").to_string();
     // Las rutas viven bajo /api
-    let mut paths = utoipa::openapi::path::Paths::new();
-    for (p, item) in std::mem::take(&mut openapi.paths.paths) {
-        paths.paths.insert(format!("/api{p}"), item);
-    }
-    openapi.paths = paths;
+    normalize(&mut openapi);
     let json = std::sync::Arc::new(openapi);
     Router::new()
         .route(
@@ -105,15 +101,64 @@ pub fn docs_router(mut openapi: utoipa::openapi::OpenApi) -> Router<AppState> {
         )
 }
 
+/// Prefija las rutas con `/api` y garantiza `operationId` únicos: utoipa usa el
+/// nombre de la función, y varios módulos tienen p. ej. `list_versions`. Los
+/// repetidos pasan a `<tag>_<nombre>` (los generadores de clientes lo exigen).
+fn normalize(openapi: &mut utoipa::openapi::OpenApi) {
+    use std::collections::HashMap;
+    use utoipa::openapi::path::{Operation, PathItem};
+
+    fn ops(item: &mut PathItem) -> impl Iterator<Item = &mut Operation> {
+        [
+            item.get.as_mut(),
+            item.put.as_mut(),
+            item.post.as_mut(),
+            item.delete.as_mut(),
+            item.options.as_mut(),
+            item.head.as_mut(),
+            item.patch.as_mut(),
+            item.trace.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    let mut paths = utoipa::openapi::path::Paths::new();
+    for (p, item) in std::mem::take(&mut openapi.paths.paths) {
+        paths.paths.insert(format!("/api{p}"), item);
+    }
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for item in paths.paths.values_mut() {
+        for op in ops(item) {
+            if let Some(id) = &op.operation_id {
+                *count.entry(id.clone()).or_default() += 1;
+            }
+        }
+    }
+    for item in paths.paths.values_mut() {
+        for op in ops(item) {
+            let Some(id) = op.operation_id.clone() else {
+                continue;
+            };
+            if count.get(&id).copied().unwrap_or(0) > 1 {
+                let tag = op
+                    .tags
+                    .as_ref()
+                    .and_then(|t| t.first())
+                    .map(|t| t.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+                    .unwrap_or_else(|| "api".into());
+                op.operation_id = Some(format!("{tag}_{id}"));
+            }
+        }
+    }
+    openapi.paths = paths;
+}
+
 /// Especificación OpenAPI completa (rutas con prefijo `/api`), sin base de datos.
 /// La usa `kimeku openapi` para que el frontend genere su cliente.
 pub fn spec() -> utoipa::openapi::OpenApi {
     let (_, mut openapi) = crate::routes::api_router().split_for_parts();
     openapi.info.version = env!("CARGO_PKG_VERSION").to_string();
-    let mut paths = utoipa::openapi::path::Paths::new();
-    for (p, item) in std::mem::take(&mut openapi.paths.paths) {
-        paths.paths.insert(format!("/api{p}"), item);
-    }
-    openapi.paths = paths;
+    normalize(&mut openapi);
     openapi
 }
