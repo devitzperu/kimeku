@@ -343,7 +343,13 @@ async fn revoke_keys() {
         .header(header::COOKIE, &editor.cookie)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(ctx.raw(req).await.status(), 403);
+    let resp = ctx.raw(req).await;
+    assert_eq!(resp.status(), 403);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "csrf_invalid");
     assert_eq!(me_status(&ctx, &key).await, 200);
 
     assert_eq!(

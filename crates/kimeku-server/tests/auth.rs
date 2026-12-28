@@ -346,6 +346,8 @@ async fn logout_revokes_session_and_requires_csrf() {
     )
     .await;
     assert_eq!(r.status, 403);
+    // Código propio, distinto de una falta de permisos (`forbidden`).
+    assert_eq!(r.body["error"]["code"], "csrf_invalid", "{}", r.body);
     let r = send(
         &ctx.app,
         "POST",
@@ -355,6 +357,7 @@ async fn logout_revokes_session_and_requires_csrf() {
     )
     .await;
     assert_eq!(r.status, 403);
+    assert_eq!(r.body["error"]["code"], "csrf_invalid", "{}", r.body);
     assert_eq!(
         ctx.request("GET", "/api/auth/me", Some(&u), None).await.0,
         200
@@ -413,6 +416,7 @@ async fn change_password_flow() {
     )
     .await;
     assert_eq!(r.status, 403);
+    assert_eq!(r.body["error"]["code"], "csrf_invalid");
     // Contraseña actual incorrecta
     let r = send(
         &ctx.app,

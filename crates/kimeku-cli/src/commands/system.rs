@@ -126,8 +126,47 @@ pub async fn probe_kimeku(host: &str, port: u16) -> Option<String> {
         .flatten()
 }
 
+/// Puerto explícito de una URL `http(s)` cuyo host es local (`localhost`, `127.x.x.x`, `::1`).
+/// `None` si el host no es local o la URL no lleva puerto.
+pub fn loopback_port(public_url: &str) -> Option<u16> {
+    let u = url::Url::parse(public_url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let local = match u.host()? {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if local { u.port() } else { None }
+}
+
+/// Aviso si `public_url` es local con un puerto distinto del puerto en el que escucha el
+/// servidor (los enlaces, OAuth y cookies apuntarían a un puerto sin nadie escuchando).
+pub fn listen_port_mismatch(public_url: &str, port: u16) -> Option<String> {
+    let p = loopback_port(public_url)?;
+    (p != port).then(|| {
+        format!("public_url ({public_url}) usa el puerto {p} pero el servidor escucha en el {port}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loopback_ports() {
+        use super::{listen_port_mismatch, loopback_port};
+        assert_eq!(loopback_port("http://127.0.0.1:3917"), Some(3917));
+        assert_eq!(loopback_port("http://localhost:8080/"), Some(8080));
+        assert_eq!(loopback_port("http://[::1]:4000"), Some(4000));
+        assert_eq!(loopback_port("http://127.0.0.2:4000"), Some(4000));
+        assert_eq!(loopback_port("http://localhost"), None);
+        assert_eq!(loopback_port("https://kimeku.example.com:8443"), None);
+        assert_eq!(loopback_port("no es url"), None);
+        assert!(listen_port_mismatch("http://127.0.0.1:3917", 3000).is_some());
+        assert!(listen_port_mismatch("http://127.0.0.1:3000", 3000).is_none());
+        assert!(listen_port_mismatch("https://k.example.com", 3000).is_none());
+    }
+
     use super::*;
 
     #[test]

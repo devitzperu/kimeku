@@ -1679,7 +1679,9 @@ name = "kimeku-cli"
 version = "0.2.0-dev"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.23.1",
+ "bcrypt",
  "clap",
  "clap_complete",
  "dialoguer",
@@ -1698,6 +1700,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "url",

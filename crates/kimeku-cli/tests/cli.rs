@@ -176,6 +176,7 @@ fn help_works_for_every_command() {
         vec!["vapid", "generate", "-h"],
         vec!["service", "install", "-h"],
         vec!["help", "doctor"],
+        vec!["migrate-from-v0", "--help"],
     ] {
         let o = kimeku(dir.path(), &args, None, &[]);
         assert!(o.status.success(), "{args:?}: {}", text(&o));
@@ -186,6 +187,47 @@ fn help_works_for_every_command() {
     }
     let o = kimeku(dir.path(), &["help", "setup"], None, &[]);
     assert!(text(&o).contains("--admin-url"));
+}
+
+/// `--public-url` local con puerto y sin `--port`: se escucha en ese puerto. Si luego no
+/// coinciden, `doctor` lo avisa.
+#[test]
+fn loopback_public_url_sets_listen_port_and_doctor_warns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("k");
+    let o = kimeku(
+        &dir,
+        &["init", "--public-url", "http://127.0.0.1:3917"],
+        None,
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let cfg = kimeku_core::Config::load(&dir).unwrap();
+    assert_eq!(cfg.port, 3917);
+    assert_eq!(cfg.public_url, "http://127.0.0.1:3917");
+
+    // --port explícito gana.
+    let dir2 = tmp.path().join("k2");
+    let o = kimeku(
+        &dir2,
+        &[
+            "init",
+            "--public-url",
+            "http://localhost:3917",
+            "--port",
+            "4100",
+        ],
+        None,
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(kimeku_core::Config::load(&dir2).unwrap().port, 4100);
+    let o = kimeku(&dir2, &["doctor"], None, &[]);
+    assert!(
+        text(&o).contains("usa el puerto 3917 pero el servidor escucha en el 4100"),
+        "{}",
+        text(&o)
+    );
 }
 
 #[test]

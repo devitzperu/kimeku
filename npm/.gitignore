@@ -1,0 +1,8 @@
+# Artefactos de release: nunca se versionan.
+kimeku-linux-*/bin/kimeku
+kimeku-linux-*/LICENSE
+kimeku-linux-*/LICENSE_EE.md
+kimeku/LICENSE
+kimeku/LICENSE_EE.md
+kimeku/README.md
+*.tgz

@@ -276,7 +276,7 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<Option<Prin
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !kimeku_core::crypto::ct_eq(sent.as_bytes(), info.csrf_token.as_bytes()) {
-            return Err(AppError::Forbidden);
+            return Err(AppError::CsrfInvalid);
         }
     }
     parts.extensions.insert(info);

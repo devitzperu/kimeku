@@ -142,6 +142,13 @@ async fn collect(ctx: &Ctx) -> Vec<Section> {
                 "En producción usa https:// detrás de un proxy con TLS",
             ));
         }
+        if let Some(w) = system::listen_port_mismatch(&cfg.public_url, cfg.port) {
+            conf.push(ck_warn(
+                "public_url",
+                w,
+                "Haz que coincidan `public_url` y `port` en kimeku.toml",
+            ));
+        }
         let data_dir = ctx.data_dir(cfg);
         match system::check_writable(&data_dir) {
             Ok(()) => {

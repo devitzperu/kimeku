@@ -15,6 +15,10 @@ pub enum AppError {
     Unauthorized,
     #[error("acceso denegado")]
     Forbidden,
+    /// Petición con cookie de sesión que modifica datos sin `X-CSRF-Token` válido
+    /// (403, código `csrf_invalid`, distinto de una falta de permisos).
+    #[error("token CSRF ausente o no válido: recarga la página e inténtalo de nuevo")]
+    CsrfInvalid,
     #[error("no encontrado")]
     NotFound,
     #[error("{0}")]
@@ -53,6 +57,7 @@ impl AppError {
         match self {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::CsrfInvalid => (StatusCode::FORBIDDEN, "csrf_invalid"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),

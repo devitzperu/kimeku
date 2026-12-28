@@ -20,6 +20,14 @@ pub fn apply_overrides(cfg: &mut Config, o: &ConfigOverrides) {
     }
     if let Some(v) = o.port {
         cfg.port = v;
+    } else if let Some(p) = o
+        .public_url
+        .as_deref()
+        .and_then(super::system::loopback_port)
+    {
+        // `--public-url http://127.0.0.1:3917` sin `--port`: se escucha en ese puerto
+        // (si no, la URL pública apuntaría a un puerto donde nadie escucha).
+        cfg.port = p;
     }
     if let Some(v) = &o.db_host {
         cfg.db_host = v.clone();

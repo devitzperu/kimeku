@@ -35,6 +35,11 @@ pub async fn run(ctx: &Ctx, args: StartArgs) -> anyhow::Result<()> {
     }
     cfg.data_dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir);
 
+    if let Some(w) = system::listen_port_mismatch(&cfg.public_url, cfg.port) {
+        ui::warn(format!(
+            "{w}: haz que coincidan `public_url` y `port` en kimeku.toml"
+        ));
+    }
     match system::port_status(&cfg.host, cfg.port).await {
         PortStatus::Free => {}
         PortStatus::Kimeku(v) => bail!(

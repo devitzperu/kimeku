@@ -453,7 +453,7 @@ pub fn ensure_secrets(ctx: &Ctx, cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn slugify(name: &str) -> String {
+pub fn slugify(name: &str) -> String {
     let mut s = String::new();
     for c in name.to_lowercase().chars() {
         let c = match c {

@@ -1,0 +1,25 @@
+{
+  "name": "@devitzperu/kimeku-linux-arm64",
+  "version": "0.2.0-dev",
+  "description": "Binario de Kimeku para Linux arm64 (estático, musl). Se instala automáticamente con @devitzperu/kimeku.",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "devitzperu",
+  "homepage": "https://github.com/devitzperu/kimeku#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devitzperu/kimeku.git",
+    "directory": "npm/kimeku-linux-arm64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/kimeku",
+    "LICENSE",
+    "LICENSE_EE.md"
+  ],
+  "preferUnplugged": true
+}

@@ -37,3 +37,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# tests de migrate-from-v0: hashes bcrypt de la v0 y login a través del servidor
+bcrypt.workspace = true
+axum.workspace = true
+tower.workspace = true
