@@ -9,13 +9,11 @@ import {
 import { fetchMe, homeForRole, meQueryKey } from "@/api/auth"
 import type { Me } from "@/api/client"
 import { AppLayout } from "@/pages/app-layout"
-import { DetailPlaceholder } from "@/pages/detail"
 import { InvitePage } from "@/pages/invite"
 import { LoginPage } from "@/pages/login"
 import { ErrorPage, NotFoundPage } from "@/pages/not-found"
-import { PortalHome, PortalLayout } from "@/pages/portal"
-import { SectionPage } from "@/pages/section"
-import { SECTIONS } from "@/pages/sections"
+import { PortalLayout } from "@/pages/portal"
+import { adminAppRoutes, portalRoutes } from "@/routes/admin"
 import { createWorkRoutes } from "@/routes/work"
 
 export type RouterContext = { queryClient: QueryClient }
@@ -53,7 +51,7 @@ const inviteRoute = createRoute({
 
 // ── Panel interno (ADMIN, EDITOR, VIEWER) ─────────────────────────────
 
-const appRoute = createRoute({
+export const appRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "_app",
   beforeLoad: async ({ context, location }) => {
@@ -66,45 +64,12 @@ const appRoute = createRoute({
 })
 export type AppRoute = typeof appRoute
 
-/** Restringe una ruta a ciertos roles (el servidor vuelve a comprobarlo en cada handler). */
-const requireRole =
-  (...roles: Me["role"][]) =>
-  ({ context }: { context: { me: Me } }) => {
-    if (!roles.includes(context.me.role)) throw redirect({ to: "/" })
-  }
-
-const page = <const P extends string>(path: P, def: (typeof SECTIONS)[keyof typeof SECTIONS], opts: { admin?: boolean } = {}) =>
-  createRoute({
-    getParentRoute: () => appRoute,
-    path,
-    beforeLoad: opts.admin ? requireRole("ADMIN") : undefined,
-    component: () => <SectionPage def={def} />,
-  })
-
-const todosRoute = page("/todos", SECTIONS.todos)
-const todoRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/todos/$id",
-  component: () => <DetailPlaceholder def={SECTIONS.todo} backTo="/todos" backLabel="Actividades" />,
-})
-const areasRoute = page("/areas", SECTIONS.areas, { admin: true })
-const organigramaRoute = page("/organigrama", SECTIONS.organigrama, { admin: true })
-const clientesRoute = page("/clientes", SECTIONS.clientes, { admin: true })
-const clienteRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/clientes/$id",
-  beforeLoad: requireRole("ADMIN"),
-  component: () => <DetailPlaceholder def={SECTIONS.clientes} backTo="/clientes" backLabel="Clientes" />,
-})
-const perfilRoute = page("/configuracion/perfil", SECTIONS.perfil)
-const tagsRoute = page("/configuracion/tags", SECTIONS.tags)
-const usuariosRoute = page("/configuracion/usuarios", SECTIONS.usuarios, { admin: true })
-const apiKeysRoute = page("/configuracion/api-keys", SECTIONS.apiKeys, { admin: true })
-const integracionesRoute = page("/configuracion/integraciones", SECTIONS.integraciones, { admin: true })
+// Inicio, procesos, flujos, bitácora e historial: ver `routes/work.tsx`.
+// Actividades, organización y configuración: ver `routes/admin.tsx`.
 
 // ── Portal de clientes (CLIENT) ───────────────────────────────────────
 
-const portalRoute = createRoute({
+export const portalRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/portal",
   beforeLoad: async ({ context, location }) => {
@@ -115,26 +80,15 @@ const portalRoute = createRoute({
   },
   component: PortalLayout,
 })
-const portalIndexRoute = createRoute({ getParentRoute: () => portalRoute, path: "/", component: PortalHome })
 
 export const routeTree = rootRoute.addChildren([
   loginRoute,
   inviteRoute,
   appRoute.addChildren([
     ...createWorkRoutes(appRoute),
-    todosRoute,
-    todoRoute,
-    areasRoute,
-    organigramaRoute,
-    clientesRoute,
-    clienteRoute,
-    perfilRoute,
-    tagsRoute,
-    usuariosRoute,
-    apiKeysRoute,
-    integracionesRoute,
+    ...adminAppRoutes,
   ]),
-  portalRoute.addChildren([portalIndexRoute]),
+  portalRoute.addChildren([...portalRoutes]),
 ])
 
 export function createAppRouter(queryClient: QueryClient) {

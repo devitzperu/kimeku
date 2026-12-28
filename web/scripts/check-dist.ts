@@ -23,6 +23,7 @@ const KNOWN_HOSTS = new Set([
   "api.ejemplo.com", // placeholder del editor de flows
   "prosemirror.net", // mensajes de error de ProseMirror (editor Markdown)
   "vuejs.org", // mensajes de error de Vue (componentes internos de Milkdown)
+  "github.com", // enlaces en mensajes de error de date-fns y hast-util-to-jsx-runtime (react-markdown)
 ])
 
 async function files(dir: string): Promise<string[]> {
