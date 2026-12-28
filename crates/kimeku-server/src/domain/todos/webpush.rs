@@ -15,6 +15,22 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
 
+/// Cliente HTTP exclusivo para enviar avisos Web Push: **no sigue redirecciones** (un
+/// servicio de push permitido no puede redirigir la petición firmada a otro host) y tiene
+/// tiempos de espera cortos.
+pub fn push_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("kimeku/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    &CLIENT
+}
+
 /// Tamaño de registro declarado en la cabecera aes128gcm.
 const RECORD_SIZE: u32 = 4096;
 /// Máximo de texto plano que cabe en un único registro (rs - 16 de tag - 1 delimitador).

@@ -962,10 +962,16 @@ async fn push_server() -> (String, Captured) {
                         .lock()
                         .unwrap()
                         .push((kind.clone(), headers, body.to_vec()));
-                    if kind == "gone" {
-                        StatusCode::GONE
-                    } else {
-                        StatusCode::CREATED
+                    use axum::response::IntoResponse;
+                    match kind.as_str() {
+                        "gone" => StatusCode::GONE.into_response(),
+                        // Un servicio que redirige: el aviso no debe seguir la redirección.
+                        "redirect" => (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [(axum::http::header::LOCATION, "/push/followed")],
+                        )
+                            .into_response(),
+                        _ => StatusCode::CREATED.into_response(),
                     }
                 },
             ),
@@ -1149,4 +1155,246 @@ async fn kimeku_server_request_vapid(
         .await
         .unwrap();
     (s, serde_json::from_slice(&b).unwrap())
+}
+
+const EVIL_RULE: &str = "FREQ=HOURLY;BYMINUTE=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59;BYSECOND=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59";
+
+#[tokio::test]
+async fn recurrence_dos_rules_and_out_of_range_dates_are_rejected() {
+    let Some(ctx) = ctx().await else { return };
+    let u = ctx.user("EDITOR", None).await;
+    for body in [
+        json!({"title": "x", "dueAt": "2026-01-01T00:00:00Z", "rrule": EVIL_RULE}),
+        json!({"title": "x", "rrule": "FREQ=HOURLY;BYMINUTE=0"}),
+        json!({"title": "x", "rrule": "FREQ=DAILY;BYSECOND=1"}),
+        json!({"title": "x", "rrule": "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1"}),
+        json!({"title": "x", "rrule": "FREQ=SECONDLY"}),
+        json!({"title": "x", "rrule": "DTSTART:00010101T000000Z\nRRULE:FREQ=HOURLY"}),
+        json!({"title": "x", "dueAt": "0001-01-01T00:00:00Z", "rrule": "FREQ=HOURLY"}),
+        json!({"title": "x", "dueAt": "1969-12-31T23:59:59Z"}),
+        json!({"title": "x", "alarmAt": "2101-01-01T00:00:00Z"}),
+        json!({"title": "x", "rrule": "FREQ=DAILY", "rruleUntil": "9999-01-01T00:00:00Z"}),
+    ] {
+        let (s, v) = ctx
+            .request("POST", "/api/todos", Some(&u), Some(body.clone()))
+            .await;
+        assert_eq!(s, 400, "{body} -> {v}");
+    }
+    let (s, _) = ctx
+        .request(
+            "POST",
+            "/api/todos/quick",
+            Some(&u),
+            Some(json!({"title": "x", "dueAt": "0001-01-01T00:00:00Z"})),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let v = create(
+        &ctx,
+        &u,
+        json!({"title": "Diaria", "dueAt": "1970-01-01T09:00:00Z", "rrule": "FREQ=DAILY"}),
+    )
+    .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    for patch in [
+        json!({"rrule": EVIL_RULE}),
+        json!({"dueAt": "0001-01-01T00:00:00Z"}),
+    ] {
+        let (s, v) = ctx
+            .request(
+                "PATCH",
+                &format!("/api/todos/{id}"),
+                Some(&u),
+                Some(patch.clone()),
+            )
+            .await;
+        assert_eq!(s, 400, "{patch} -> {v}");
+    }
+
+    // Una serie diaria válida desde 1970 se completa rápido y salta al futuro.
+    let t = std::time::Instant::now();
+    let (s, v) = ctx
+        .request("POST", &format!("/api/todos/{id}/complete"), Some(&u), None)
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        t.elapsed()
+    );
+    let next = v["nextOccurrence"]["dueAt"].as_str().unwrap();
+    assert!(next > jiff::Timestamp::now().to_string().as_str(), "{next}");
+    assert!(
+        next.ends_with("09:00:00Z") || next.contains("T09:00:00"),
+        "{next}"
+    );
+
+    // Una regla maliciosa guardada antes del arreglo no bloquea: no hay siguiente ocurrencia.
+    let legacy = create(&ctx, &u, json!({"title": "Antigua"})).await;
+    let legacy = legacy["id"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE todos SET rrule = $2, due_at = '0001-01-01T00:00:00Z', alarm_at = '0001-01-01T00:00:00Z' WHERE id = $1",
+    )
+    .bind(&legacy)
+    .bind(EVIL_RULE)
+    .execute(&ctx.state.pool)
+    .await
+    .unwrap();
+    let t = std::time::Instant::now();
+    let (s, v) = ctx
+        .request(
+            "POST",
+            &format!("/api/todos/{legacy}/complete"),
+            Some(&u),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["nextOccurrence"], Value::Null);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_requests_do_not_wait_for_row_locks() {
+    let Some(ctx) = ctx().await else { return };
+    let owner = ctx.user("EDITOR", None).await;
+    let stranger = ctx.user("EDITOR", None).await;
+    let v = create(&ctx, &owner, json!({"title": "Bloqueada"})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    // Otra transacción mantiene bloqueada la fila.
+    let mut hold = ctx.state.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM todos WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(3);
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/api/todos/{id}"),
+            Some(json!({"title": "x"})),
+        ),
+        ("DELETE", format!("/api/todos/{id}"), None),
+        ("POST", format!("/api/todos/{id}/complete"), None),
+    ] {
+        let r = tokio::time::timeout(wait, ctx.request(method, &path, Some(&stranger), body))
+            .await
+            .expect("no debe esperar al bloqueo");
+        assert_eq!(r.0, 404, "{method} {path}");
+    }
+    hold.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn alarms_skip_disabled_and_client_owners_and_never_follow_redirects() {
+    let Some(ctx) = ctx().await else { return };
+    use kimeku_server::jobs::alarms;
+    let vapid_private = b64(&[42u8; 32]);
+    let mut config = (*ctx.state.config).clone();
+    config.vapid_private_key = Some(vapid_private);
+    config.vapid_subject = Some("mailto:ops@example.com".into());
+    let state = kimeku_server::AppState::new(ctx.state.pool.clone(), config).unwrap();
+    let (base, cap) = push_server().await;
+    let (_, p256dh, auth) = subscriber(3);
+
+    let active = ctx.user("VIEWER", None).await;
+    let disabled = ctx.user("VIEWER", None).await;
+    let client = ctx.client("C").await;
+    let client_user = ctx.user("CLIENT", Some(&client)).await;
+    let mut todo_of = std::collections::HashMap::new();
+    for (u, kind) in [
+        (&active, "redirect"),
+        (&disabled, "ok"),
+        (&client_user, "ok"),
+    ] {
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO todos (org_id, owner_id, title, alarm_at) VALUES ($1, $2, 'Aviso', now() - interval '1 minute') RETURNING id",
+        )
+        .bind(&ctx.org_id)
+        .bind(&u.id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .unwrap();
+        todo_of.insert(u.id.clone(), id);
+        sqlx::query("INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1, $2, $3, $4)")
+            .bind(&u.id)
+            .bind(format!("{base}/push/{kind}?u={}", u.id))
+            .bind(&p256dh)
+            .bind(b64(&auth))
+            .execute(&ctx.state.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+        .bind(&disabled.id)
+        .execute(&ctx.state.pool)
+        .await
+        .unwrap();
+
+    let stats = alarms::run_once_any_endpoint(&state).await.unwrap();
+    assert_eq!(
+        stats.scanned, 1,
+        "solo el usuario activo e interno: {stats:?}"
+    );
+    assert_eq!(
+        (stats.sent, stats.failed),
+        (0, 1),
+        "la redirección no se sigue"
+    );
+    let kinds: Vec<String> = cap.0.lock().unwrap().iter().map(|r| r.0.clone()).collect();
+    assert_eq!(kinds, vec!["redirect".to_string()], "nunca /push/followed");
+    for (u, expect_sent) in [(&active, true), (&disabled, false), (&client_user, false)] {
+        let sent: bool =
+            sqlx::query_scalar("SELECT alarm_sent_at IS NOT NULL FROM todos WHERE id = $1")
+                .bind(&todo_of[&u.id])
+                .fetch_one(&ctx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(sent, expect_sent, "{}", u.id);
+    }
+}
+
+#[tokio::test]
+async fn push_endpoint_of_another_org_cannot_be_taken_over() {
+    let Some(ctx) = ctx().await else { return };
+    let a = ctx.user("VIEWER", None).await;
+    let (_, foreign) = other_org_user(&ctx, "VIEWER").await;
+    let (_, p256dh, auth) = subscriber(7);
+    let endpoint = "https://fcm.googleapis.com/fcm/send/shared-browser";
+    let body = json!({"endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": b64(&auth)}});
+    let (s, v) = ctx
+        .request(
+            "POST",
+            "/api/push/subscriptions",
+            Some(&foreign),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let (s, v) = ctx
+        .request(
+            "POST",
+            "/api/push/subscriptions",
+            Some(&a),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(s, 409, "{v}");
+    assert!(!v.to_string().contains(&foreign.id), "{v}");
+    let owners: Vec<String> =
+        sqlx::query_scalar("SELECT user_id FROM push_subscriptions WHERE endpoint = $1")
+            .bind(endpoint)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        owners,
+        vec![foreign.id.clone()],
+        "la suscripción ajena sigue intacta"
+    );
 }

@@ -107,14 +107,15 @@ async fn clients_only_see_their_visible_todos() {
     assert_eq!(list.len(), 1, "{v}");
     let t = &list[0];
     assert_eq!(t["id"], visible_a);
-    assert_eq!(t["processTitle"], "Onboarding");
-    assert_eq!(t["areaNames"], json!(["Soporte"]));
+    // El proceso es interno (no compartido con A): ni su título ni áreas internas.
+    assert_eq!(t["processTitle"], Value::Null, "{t}");
+    assert!(!v.to_string().contains("Onboarding"), "{v}");
+    assert!(!v.to_string().contains("Soporte"), "{v}");
     let mut keys: Vec<&str> = t.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(
         keys,
         [
-            "areaNames",
             "completedAt",
             "description",
             "dueAt",
@@ -125,6 +126,24 @@ async fn clients_only_see_their_visible_todos() {
         ],
         "solo campos mínimos"
     );
+    // Si el proceso se comparte con A, A ve su título (y B sigue sin verlo).
+    sqlx::query("INSERT INTO process_clients (process_id, client_id) VALUES ($1, $2)")
+        .bind(&proc_id)
+        .bind(&a)
+        .execute(&ctx.state.pool)
+        .await
+        .unwrap();
+    let (s, v) = ctx
+        .request(
+            "GET",
+            &format!("/api/portal/todos/{visible_a}"),
+            Some(&ua),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["processTitle"], "Onboarding");
+    assert!(v.get("areaNames").is_none());
 
     let (s, v) = ctx
         .request("GET", "/api/portal/todos", Some(&ub), None)
@@ -355,4 +374,118 @@ async fn notify_is_transactional_and_filtered() {
     assert_eq!(ev["id"], hidden);
     assert!(!ba.contains("Secreta"));
     assert!(!ba.contains("todo:upsert"));
+}
+
+/// Espera a que el stream termine (`true`) o a que se agote el tiempo (`false`).
+async fn stream_ends(
+    body: &mut (impl futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+    buf: &mut String,
+    wait: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, body.next()).await {
+            Err(_) => return false,
+            Ok(None) | Ok(Some(Err(_))) => return true,
+            Ok(Some(Ok(chunk))) => buf.push_str(&String::from_utf8_lossy(&chunk)),
+        }
+    }
+}
+
+/// Provoca un aviso para el cliente (un upsert de una actividad visible para él).
+async fn poke(ctx: &TestCtx, owner: &TestUser, client: &str) {
+    let (s, v) = ctx
+        .request(
+            "POST",
+            "/api/todos",
+            Some(owner),
+            Some(json!({"title": "aviso", "visibleToClient": true, "clientId": client})),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+}
+
+#[tokio::test]
+async fn sse_ends_when_principal_is_no_longer_valid() {
+    let Some(ctx) = ctx().await else { return };
+    let owner = ctx.user("EDITOR", None).await;
+    let a = ctx.client("A").await;
+    let b = ctx.client("B").await;
+
+    // (descripción, cambio que invalida al usuario)
+    let cases: [(&str, &str); 4] = [
+        (
+            "logout",
+            "UPDATE sessions SET revoked_at = now() WHERE user_id = $1",
+        ),
+        (
+            "deshabilitado",
+            "UPDATE users SET disabled_at = now() WHERE id = $1",
+        ),
+        (
+            "cambio de cliente",
+            "UPDATE users SET client_id = $2 WHERE id = $1",
+        ),
+        (
+            "cambio de rol",
+            "UPDATE users SET role = 'VIEWER', client_id = NULL WHERE id = $1",
+        ),
+    ];
+    for (what, sql) in cases {
+        let ua = ctx.user("CLIENT", Some(&a)).await;
+        let mut sa = open_stream(&ctx, &ua).await;
+        let mut ba = String::new();
+        assert!(
+            next_event(&mut sa, &mut ba, "ready", Duration::from_secs(5))
+                .await
+                .is_some()
+        );
+        // Válido: recibe el aviso.
+        poke(&ctx, &owner, &a).await;
+        assert!(
+            next_event(&mut sa, &mut ba, "todo:upsert", Duration::from_secs(10))
+                .await
+                .is_some(),
+            "{what}: antes del cambio"
+        );
+        sqlx::query(sql)
+            .bind(&ua.id)
+            .bind(&b)
+            .execute(&ctx.state.pool)
+            .await
+            .unwrap();
+        ba.clear();
+        poke(&ctx, &owner, &a).await;
+        assert!(
+            stream_ends(&mut sa, &mut ba, Duration::from_secs(10)).await,
+            "{what}: el stream debe terminar"
+        );
+        assert!(!ba.contains("todo:upsert"), "{what}: {ba}");
+    }
+}
+
+#[tokio::test]
+async fn sse_streams_per_user_are_capped() {
+    let Some(ctx) = ctx().await else { return };
+    let a = ctx.client("A").await;
+    let ua = ctx.user("CLIENT", Some(&a)).await;
+    let other = ctx.user("CLIENT", Some(&a)).await;
+    let mut open = Vec::new();
+    for _ in 0..kimeku_server::routes::portal::MAX_STREAMS_PER_USER {
+        open.push(open_stream(&ctx, &ua).await);
+    }
+    let req = || {
+        Request::builder()
+            .uri("/api/portal/stream")
+            .header(header::COOKIE, &ua.cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(ctx.raw(req()).await.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Otro usuario no se ve afectado.
+    let _o = open_stream(&ctx, &other).await;
+    // Al cerrar uno, se libera la plaza.
+    drop(open.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ctx.raw(req()).await.status(), StatusCode::OK);
 }
