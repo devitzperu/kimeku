@@ -62,6 +62,7 @@ pub struct AreaMember {
     pub user_id: String,
     pub name: String,
     pub email: String,
+    #[schema(value_type = crate::routes::users::UserRole)]
     pub role: String,
     pub added_at: String,
 }

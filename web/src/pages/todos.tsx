@@ -20,7 +20,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
-type Filters = { status: string; dueFrom: string; dueTo: string; tagId: string; processId: string }
+type Filters = { status: TodoStatus | ""; dueFrom: string; dueTo: string; tagId: string; processId: string }
 const EMPTY_FILTERS: Filters = { status: "", dueFrom: "", dueTo: "", tagId: "", processId: "" }
 
 /** Estado compartido de los diálogos (editar, transición, eliminar). */
@@ -134,7 +134,7 @@ function FiltersBar({ value, onChange }: { value: Filters; onChange: (f: Filters
   const active = Object.values(value).some(Boolean)
   return (
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]">
-      <NativeSelect aria-label="Estado" value={value.status} onChange={(e) => set({ status: e.target.value })}>
+      <NativeSelect aria-label="Estado" value={value.status} onChange={(e) => set({ status: e.target.value as TodoStatus | "" })}>
         <option value="">Todos los estados</option>
         {(Object.keys(STATUS_META) as TodoStatus[]).map((s) => (
           <option key={s} value={s}>
@@ -168,7 +168,6 @@ function FiltersBar({ value, onChange }: { value: Filters; onChange: (f: Filters
 }
 
 function MyTodos() {
-  const me = useSession()
   const [filters, setFilters] = React.useState<Filters>(EMPTY_FILTERS)
   const actions = useTodoActions()
   const query = useInfiniteQuery({
@@ -216,7 +215,7 @@ function MyTodos() {
             <TodoRow
               key={t.id}
               todo={t}
-              canEdit={t.ownerId === me?.id}
+              canEdit={t.canEdit}
               onEdit={actions.onEdit}
               onDelete={actions.onDelete}
               onTransition={actions.onTransition}
@@ -240,9 +239,18 @@ function MyTodos() {
 function TeamTodos() {
   const me = useSession()
   const isAdmin = me?.role === "ADMIN"
-  const users = useUsers()
+  // ADMIN puede ver el equipo de cualquiera; el resto, solo a quienes dependen de él.
+  const users = useUsers(isAdmin)
+  const subordinates = useQuery({
+    queryKey: ["org-nodes", "subordinates"],
+    queryFn: () => unwrap(api.GET("/api/org-nodes/subordinates")).then((r) => r.items),
+    enabled: !isAdmin,
+  })
+  const people = isAdmin
+    ? (users.data ?? []).filter((u) => u.role !== "CLIENT" && !u.isService && u.id !== me?.id).map((u) => ({ id: u.id, name: u.name }))
+    : (subordinates.data ?? []).map((s) => ({ id: s.userId, name: s.name }))
   const [rootUserId, setRootUserId] = React.useState("")
-  const [status, setStatus] = React.useState("")
+  const [status, setStatus] = React.useState<TodoStatus | "">("")
   const actions = useTodoActions()
   const query = useQuery({
     queryKey: [...qk.todos, "team", { rootUserId, status }],
@@ -257,16 +265,14 @@ function TeamTodos() {
           <Label htmlFor="team-root">Equipo de</Label>
           <NativeSelect id="team-root" value={rootUserId} onChange={(e) => setRootUserId(e.target.value)}>
             <option value="">Yo (mi línea en el organigrama)</option>
-            {(users.data ?? [])
-              .filter((u) => u.role !== "CLIENT" && !u.isService && u.id !== me?.id)
-              .map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name}
-                </option>
-              ))}
+            {people.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.name}
+              </option>
+            ))}
           </NativeSelect>
         </div>
-        <NativeSelect aria-label="Estado" className="sm:w-48" value={status} onChange={(e) => setStatus(e.target.value)}>
+        <NativeSelect aria-label="Estado" className="sm:w-48" value={status} onChange={(e) => setStatus(e.target.value as TodoStatus | "")}>
           <option value="">Todos los estados</option>
           {(Object.keys(STATUS_META) as TodoStatus[]).map((s) => (
             <option key={s} value={s}>
@@ -304,7 +310,7 @@ function TeamTodos() {
                     <TodoRow
                       key={t.id}
                       todo={t}
-                      canEdit={t.ownerId === me?.id}
+                      canEdit={t.canEdit}
                       onEdit={actions.onEdit}
                       onDelete={actions.onDelete}
                       onTransition={actions.onTransition}

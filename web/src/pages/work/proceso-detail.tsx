@@ -36,7 +36,9 @@ export function ProcesoPage() {
   const [newChild, setNewChild] = React.useState(false)
 
   const p = process.data
-  const canEdit = Boolean(p?.canEdit) && canWrite
+  // Capacidades calculadas por el servidor con `can()`.
+  const canEdit = Boolean(p?.canEdit)
+  const canDelete = Boolean(p?.canDelete)
   let tab: Tab = (TABS as readonly string[]).includes(rawTab ?? "") ? (rawTab as Tab) : "documento"
   if (tab === "editar" && p && !canEdit) tab = "documento"
   const setTab = (t: string) => void navigate({ search: { tab: t === "documento" ? undefined : t }, replace: true })
@@ -118,7 +120,7 @@ export function ProcesoPage() {
               Editar
             </Button>
           )}
-          {canEdit && (
+          {canDelete && (
             <Button size="icon-sm" variant="ghost" className="text-danger" onClick={() => setDeleting(true)} aria-label="Eliminar proceso">
               <Trash2 className="h-3.5 w-3.5" />
             </Button>

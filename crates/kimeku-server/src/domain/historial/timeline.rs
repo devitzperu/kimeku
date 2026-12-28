@@ -7,12 +7,12 @@ use utoipa::{IntoParams, ToSchema};
 /// Entrada de la línea de tiempo.
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct ActivityEntry {
+pub struct TimelineEntry {
     pub id: i64,
     pub action: String,
     pub actor_id: Option<String>,
     pub actor_name: Option<String>,
-    /// `user` | `api_key` | `system`
+    #[schema(value_type = crate::routes::activity::ActorKind)]
     pub actor_kind: String,
     pub before: Option<serde_json::Value>,
     pub after: Option<serde_json::Value>,
@@ -22,8 +22,8 @@ pub struct ActivityEntry {
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ActivityPage {
-    pub items: Vec<ActivityEntry>,
+pub struct TimelinePage {
+    pub items: Vec<TimelineEntry>,
     /// Pasar como `cursor` para la página siguiente (más antigua). `null` si no hay más.
     pub next_cursor: Option<String>,
 }
@@ -44,10 +44,10 @@ pub async fn fetch(
     entity_type: &str,
     entity_id: &str,
     q: &TimelineQuery,
-) -> sqlx::Result<ActivityPage> {
+) -> sqlx::Result<TimelinePage> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let cursor: Option<i64> = q.cursor.as_deref().and_then(|c| c.parse().ok());
-    let mut items: Vec<ActivityEntry> = sqlx::query_as(concat!(
+    let mut items: Vec<TimelineEntry> = sqlx::query_as(concat!(
         "SELECT a.id, a.action, a.actor_id, u.name AS actor_name, a.actor_kind, a.before, a.after, a.reason, ",
         ts!("a.created_at"),
         " AS created_at
@@ -69,5 +69,5 @@ pub async fn fetch(
     } else {
         None
     };
-    Ok(ActivityPage { items, next_cursor })
+    Ok(TimelinePage { items, next_cursor })
 }

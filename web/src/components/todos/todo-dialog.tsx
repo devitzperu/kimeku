@@ -120,7 +120,7 @@ function TodoForm({ todo, defaults, onDone }: { todo: Todo | null; defaults?: Pa
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Field id="todo-priority" label="Prioridad">
-          <NativeSelect id="todo-priority" value={priority} onChange={(e) => setPriority(Number(e.target.value))}>
+          <NativeSelect id="todo-priority" value={priority} onChange={(e) => setPriority(Number(e.target.value) as Schemas["TodoPriority"])}>
             {PRIORITY_LABEL.map((l, i) => (
               <option key={l} value={i}>
                 {l}

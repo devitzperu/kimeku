@@ -4,6 +4,7 @@
 //! - Crear: EDITOR+ (los procesos vinculados deben ser visibles para quien crea).
 //! - Editar: el autor (EDITOR+) o un ADMIN. Antes de cada cambio se guarda una
 //!   instantánea completa en `bitacora_versions`.
+//! - Restaurar una versión: como editar (crea una versión nueva; ver [`restore_version`]).
 //! - Borrar: ADMIN.
 //!
 //! Cada cambio queda en `activity_log` en la misma transacción.
@@ -25,8 +26,10 @@ use crate::attachments::{self, AttachmentView, Parent};
 use crate::auth::Auth;
 use crate::domain::files::{self as fdom, ownership};
 use crate::domain::flows::store::finish_tx;
-use crate::domain::historial::timeline::{self, ActivityPage, TimelineQuery};
+use crate::domain::historial::timeline::{self, TimelinePage, TimelineQuery};
 use crate::domain::historial::ts;
+use crate::domain::processes::diff::field_diff;
+use crate::routes::processes::VersionDiff;
 use crate::{AppError, AppResult, AppState};
 
 pub const MAX_TITLE: usize = 200;
@@ -41,6 +44,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_bitacora, update_bitacora, delete_bitacora))
         .routes(routes!(list_versions))
         .routes(routes!(get_version))
+        .routes(routes!(diff_bitacora_versions))
+        .routes(routes!(restore_bitacora_version))
         .routes(routes!(bitacora_activity))
 }
 
@@ -104,7 +109,7 @@ pub(crate) fn page_limit(l: Option<i64>) -> i64 {
 
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct ProcessRef {
+pub struct LinkedProcess {
     pub id: String,
     pub title: String,
 }
@@ -132,8 +137,48 @@ async fn visible_processes(
     Ok(out)
 }
 
+/// Adjunto tal como queda en una instantánea de bitácora.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BitacoraAttachmentSnapshot {
+    pub file_id: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+}
+
+/// Estado completo de una bitácora: lo que se guarda en `bitacora_versions.data` y en
+/// `activity_log` (antes/después).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BitacoraSnapshot {
+    pub title: String,
+    pub description: Option<String>,
+    /// Número de versión de este estado.
+    pub version: i32,
+    pub author_id: Option<String>,
+    /// Procesos vinculados (ordenados por id).
+    pub process_ids: Vec<String>,
+    pub attachments: Vec<BitacoraAttachmentSnapshot>,
+}
+
+impl BitacoraSnapshot {
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Solo el contenido comparable entre versiones (sin el número de versión).
+    fn content_value(&self) -> serde_json::Value {
+        let mut v = self.to_value();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("version");
+        }
+        v
+    }
+}
+
 /// Instantánea completa de una bitácora (para versiones y trazabilidad).
-async fn snapshot(conn: &mut PgConnection, id: &str) -> AppResult<serde_json::Value> {
+async fn load_snapshot(conn: &mut PgConnection, id: &str) -> AppResult<BitacoraSnapshot> {
     let (title, description, version, author_id, process_ids): (
         String,
         Option<String>,
@@ -150,19 +195,26 @@ async fn snapshot(conn: &mut PgConnection, id: &str) -> AppResult<serde_json::Va
     .fetch_one(&mut *conn)
     .await?;
     let atts = attachments::list(conn, Parent::Bitacora(id)).await?;
-    Ok(serde_json::json!({
-        "title": title,
-        "description": description,
-        "version": version,
-        "authorId": author_id,
-        "processIds": process_ids,
-        "attachments": atts.iter().map(|a| serde_json::json!({
-            "fileId": a.file_id,
-            "originalName": a.original_name,
-            "mimeType": a.mime_type,
-            "sizeBytes": a.size_bytes,
-        })).collect::<Vec<_>>(),
-    }))
+    Ok(BitacoraSnapshot {
+        title,
+        description,
+        version,
+        author_id,
+        process_ids,
+        attachments: atts
+            .into_iter()
+            .map(|a| BitacoraAttachmentSnapshot {
+                file_id: a.file_id,
+                original_name: a.original_name,
+                mime_type: a.mime_type,
+                size_bytes: a.size_bytes,
+            })
+            .collect(),
+    })
+}
+
+async fn snapshot(conn: &mut PgConnection, id: &str) -> AppResult<serde_json::Value> {
+    Ok(load_snapshot(conn, id).await?.to_value())
 }
 
 // ───────────────────────── Tipos de la API ─────────────────────────
@@ -175,7 +227,7 @@ pub struct BitacoraSummary {
     pub version: i32,
     pub author_id: Option<String>,
     pub author_name: Option<String>,
-    pub processes: Vec<ProcessRef>,
+    pub processes: Vec<LinkedProcess>,
     pub attachment_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -197,11 +249,17 @@ pub struct BitacoraDetail {
     pub version: i32,
     pub author_id: Option<String>,
     pub author_name: Option<String>,
-    pub processes: Vec<ProcessRef>,
+    pub processes: Vec<LinkedProcess>,
     pub attachments: Vec<AttachmentView>,
     pub versions_count: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// Si quien consulta puede editarla (autor EDITOR+ o ADMIN).
+    pub can_edit: bool,
+    /// Si puede restaurar una versión anterior (mismas reglas que editar).
+    pub can_restore: bool,
+    /// Si puede borrarla (ADMIN).
+    pub can_delete: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -269,7 +327,20 @@ pub struct BitacoraVersionDetail {
     pub edited_by_name: Option<String>,
     pub created_at: String,
     /// Instantánea: título, descripción, procesos y adjuntos de esa versión.
-    pub data: serde_json::Value,
+    #[schema(value_type = BitacoraSnapshot)]
+    pub data: sqlx::types::Json<BitacoraSnapshot>,
+}
+
+/// Resultado de restaurar una versión.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BitacoraRestoreResult {
+    pub bitacora: BitacoraDetail,
+    /// Versión restaurada.
+    pub restored_from: i32,
+    /// Procesos de esa versión que no se volvieron a vincular (ya no existen o quien
+    /// restaura no puede verlos).
+    pub skipped_process_ids: Vec<String>,
 }
 
 // ───────────────────────── Handlers ─────────────────────────
@@ -283,6 +354,15 @@ async fn load_resource(conn: &mut PgConnection, p: &Principal, id: &str) -> AppR
         .ok_or(AppError::NotFound)?;
     require_read(p, &res)?;
     Ok(res)
+}
+
+/// Autoriza `action` **sin tomar bloqueos** (404 si no es visible, 403 sin permiso). Se
+/// repite después con la fila bloqueada.
+async fn preauthorize(state: &AppState, p: &Principal, id: &str, action: Action) -> AppResult<()> {
+    let mut conn = state.pool.acquire().await?;
+    let res = load_resource(&mut conn, p, id).await?;
+    can(p, action, &res)?;
+    Ok(())
 }
 
 async fn process_refs(
@@ -334,12 +414,16 @@ async fn load_detail(
     .fetch_one(&mut *conn)
     .await?;
     let titles = process_refs(conn, &p.org_id, &row.6).await?;
-    let mut processes: Vec<ProcessRef> = titles
+    let mut processes: Vec<LinkedProcess> = titles
         .into_iter()
-        .map(|(id, title)| ProcessRef { id, title })
+        .map(|(id, title)| LinkedProcess { id, title })
         .collect();
     processes.sort_by(|a, b| a.title.cmp(&b.title));
     let attachments = attachments::list(conn, Parent::Bitacora(id)).await?;
+    let res = ownership::bitacora_resource(conn, &p.org_id, id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let can_edit = can(p, Action::Update, &res).is_ok();
     Ok(BitacoraDetail {
         id: row.0,
         title: row.1,
@@ -352,6 +436,9 @@ async fn load_detail(
         versions_count: row.7,
         created_at: row.8,
         updated_at: row.9,
+        can_edit,
+        can_restore: can_edit,
+        can_delete: can(p, Action::Delete, &res).is_ok(),
     })
 }
 
@@ -459,7 +546,7 @@ async fn list_bitacoras(
                 .5
                 .iter()
                 .filter_map(|id| {
-                    titles.get(id).map(|t| ProcessRef {
+                    titles.get(id).map(|t| LinkedProcess {
                         id: id.clone(),
                         title: t.clone(),
                     })
@@ -596,6 +683,7 @@ async fn update_bitacora(
     Path(id): Path<String>,
     Json(body): Json<UpdateBitacora>,
 ) -> AppResult<Json<BitacoraDetail>> {
+    preauthorize(&state, &p, &id, Action::Update).await?;
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         // Bloquea la fila: dos ediciones simultáneas no pueden tomar el mismo número de versión.
@@ -737,6 +825,7 @@ async fn delete_bitacora(
     Auth(p): Auth,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
+    preauthorize(&state, &p, &id, Action::Delete).await?;
     let mut tx = state.pool.begin().await?;
     let r: AppResult<_> = async {
         let locked: Option<String> =
@@ -845,13 +934,236 @@ async fn get_version(
     row.map(Json).ok_or(AppError::NotFound)
 }
 
+/// Número de versión en una ruta: un entero o `current` (la vigente).
+fn parse_version(raw: &str, current: i32) -> AppResult<i32> {
+    if raw == "current" {
+        return Ok(current);
+    }
+    raw.parse::<i32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or(AppError::NotFound)
+}
+
+/// Instantánea de la versión `v`: la vigente o una guardada (404 si no existe).
+async fn resolve_version(
+    conn: &mut PgConnection,
+    id: &str,
+    v: i32,
+) -> AppResult<(BitacoraSnapshot, bool)> {
+    let current = load_snapshot(conn, id).await?;
+    if v == current.version {
+        return Ok((current, true));
+    }
+    let data: Option<sqlx::types::Json<BitacoraSnapshot>> = sqlx::query_scalar(
+        "SELECT data FROM bitacora_versions WHERE bitacora_id = $1 AND version = $2",
+    )
+    .bind(id)
+    .bind(v)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut snap = data.ok_or(AppError::NotFound)?.0;
+    snap.version = v;
+    Ok((snap, false))
+}
+
+async fn current_version(conn: &mut PgConnection, org_id: &str, id: &str) -> AppResult<i32> {
+    sqlx::query_scalar("SELECT version FROM bitacoras WHERE id = $1 AND org_id = $2")
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// Diferencias por campo entre dos versiones (diff por líneas en título y descripción).
+/// `a` y `b` son números de versión o `current`.
+#[utoipa::path(
+    get,
+    path = "/bitacora/{id}/versions/{a}/diff/{b}",
+    tag = "bitacora",
+    params(
+        ("id" = String, Path),
+        ("a" = String, Path, description = "Versión de origen (número o `current`)"),
+        ("b" = String, Path, description = "Versión de destino (número o `current`)"),
+    ),
+    responses((status = 200, body = VersionDiff), (status = 401), (status = 404)),
+    security(("session" = []), ("api_key" = []))
+)]
+async fn diff_bitacora_versions(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path((id, a, b)): Path<(String, String, String)>,
+) -> AppResult<Json<VersionDiff>> {
+    let mut conn = state.pool.acquire().await?;
+    load_resource(&mut conn, &p, &id).await?;
+    let current = current_version(&mut conn, &p.org_id, &id).await?;
+    let (va, vb) = (parse_version(&a, current)?, parse_version(&b, current)?);
+    let (sa, _) = resolve_version(&mut conn, &id, va).await?;
+    let (sb, _) = resolve_version(&mut conn, &id, vb).await?;
+    Ok(Json(VersionDiff {
+        from: va,
+        to: vb,
+        changes: field_diff(&sa.content_value(), &sb.content_value()),
+    }))
+}
+
+/// Restaura título, descripción y procesos vinculados de una versión anterior como una
+/// versión nueva (`restored`). Mismos permisos que editar. Solo se vuelven a vincular los
+/// procesos que siguen existiendo y que quien restaura puede ver (el resto se informa en
+/// `skippedProcessIds`). Los adjuntos no se restauran.
+#[utoipa::path(
+    post,
+    path = "/bitacora/{id}/versions/{version}/restore",
+    tag = "bitacora",
+    params(("id" = String, Path), ("version" = i32, Path)),
+    responses(
+        (status = 200, body = BitacoraRestoreResult),
+        (status = 400, description = "Es la versión vigente"),
+        (status = 401),
+        (status = 403, description = "No es el autor ni ADMIN"),
+        (status = 404),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+async fn restore_bitacora_version(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path((id, version)): Path<(String, i32)>,
+) -> AppResult<Json<BitacoraRestoreResult>> {
+    preauthorize(&state, &p, &id, Action::Update).await?;
+    let mut tx = state.pool.begin().await?;
+    let r = restore_in_tx(&mut tx, &p, &id, version).await;
+    Ok(Json(finish_tx(tx, r).await?))
+}
+
+async fn restore_in_tx(
+    tx: &mut PgConnection,
+    p: &Principal,
+    id: &str,
+    v: i32,
+) -> AppResult<BitacoraRestoreResult> {
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT version FROM bitacoras WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(&p.org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current) = locked else {
+        return Err(AppError::NotFound);
+    };
+    let res = load_resource(tx, p, id).await?;
+    can(p, Action::Update, &res)?;
+    let Resource::Bitacora { author_id, .. } = &res else {
+        return Err(AppError::NotFound);
+    };
+    let author_id = author_id.clone();
+    let (target, is_current) = resolve_version(tx, id, v).await?;
+    if is_current || v == current {
+        return Err(AppError::bad_request("esa es la versión vigente"));
+    }
+    let title = validate_title(&target.title)?;
+    let description = validate_text(
+        target.description.as_deref(),
+        MAX_DESCRIPTION,
+        "la descripción",
+    )?;
+
+    // Procesos: solo los que existen y quien restaura puede ver.
+    let wanted = validate_ids(&target.process_ids, MAX_PROCESSES, "procesos")?;
+    let infos = ownership::process_infos(tx, &p.org_id, &wanted).await?;
+    let mut kept = Vec::new();
+    let mut kept_infos = Vec::new();
+    let mut skipped = Vec::new();
+    for pid in wanted {
+        match infos.get(&pid) {
+            Some(info) if can(p, Action::Read, &Resource::Process(info.clone())).is_ok() => {
+                kept_infos.push(info.clone());
+                kept.push(pid);
+            }
+            _ => skipped.push(pid),
+        }
+    }
+    // Con los procesos restaurados también debe poder editarla.
+    can(
+        p,
+        Action::Update,
+        &Resource::Bitacora {
+            org_id: p.org_id.clone(),
+            author_id,
+            processes: kept_infos,
+        },
+    )?;
+
+    let before = load_snapshot(tx, id).await?;
+    let note = format!("restaurada la versión {v}");
+    sqlx::query(
+        "INSERT INTO bitacora_versions (bitacora_id, version, data, note, edited_by)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(current)
+    .bind(before.to_value())
+    .bind(&note)
+    .bind(&p.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE bitacoras SET title = $2, description = $3, version = version + 1
+         WHERE id = $1 AND org_id = $4",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(&description)
+    .bind(&p.org_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM bitacora_processes WHERE bitacora_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO bitacora_processes (bitacora_id, process_id) SELECT $1, unnest($2::text[])",
+    )
+    .bind(id)
+    .bind(&kept)
+    .execute(&mut *tx)
+    .await?;
+    let mut after = load_snapshot(tx, id).await?.to_value();
+    if let Some(m) = after.as_object_mut() {
+        m.insert("restoredFrom".into(), serde_json::json!(v));
+        if !skipped.is_empty() {
+            m.insert("skippedProcessIds".into(), serde_json::json!(skipped));
+        }
+    }
+    activity::record(
+        tx,
+        p,
+        Entry {
+            entity_type: "bitacora",
+            entity_id: id,
+            action: "restored",
+            before: Some(before.to_value()),
+            after: Some(after),
+            reason: Some(&note),
+        },
+    )
+    .await?;
+    Ok(BitacoraRestoreResult {
+        bitacora: load_detail(tx, p, id).await?,
+        restored_from: v,
+        skipped_process_ids: skipped,
+    })
+}
+
 /// Línea de tiempo de una bitácora (`activity_log`).
 #[utoipa::path(
     get,
     path = "/bitacora/{id}/activity",
     tag = "bitacora",
     params(("id" = String, Path), TimelineQuery),
-    responses((status = 200, body = ActivityPage), (status = 401), (status = 404)),
+    responses((status = 200, body = TimelinePage), (status = 401), (status = 404)),
     security(("session" = []), ("api_key" = []))
 )]
 async fn bitacora_activity(
@@ -859,7 +1171,7 @@ async fn bitacora_activity(
     Auth(p): Auth,
     Path(id): Path<String>,
     Query(q): Query<TimelineQuery>,
-) -> AppResult<Json<ActivityPage>> {
+) -> AppResult<Json<TimelinePage>> {
     let mut conn = state.pool.acquire().await?;
     load_resource(&mut conn, &p, &id).await?;
     Ok(Json(

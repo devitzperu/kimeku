@@ -22,7 +22,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use kimeku_authz::{Action, Principal, Resource, Role, can};
+use kimeku_authz::{Action, Kind, Principal, Resource, Role, Scope, can};
 use kimeku_core::password::verify_password_async;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,6 +49,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(login))
         .routes(routes!(logout))
         .routes(routes!(me))
+        .routes(routes!(grantable_scopes))
         .routes(routes!(change_password))
         .routes(routes!(register))
         .routes(routes!(get_invitation))
@@ -86,7 +87,7 @@ pub struct MeResponse {
     pub id: String,
     pub name: String,
     pub email: String,
-    /// `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`
+    #[schema(value_type = crate::routes::users::UserRole)]
     pub role: String,
     pub client_id: Option<String>,
     pub org_id: String,
@@ -97,6 +98,17 @@ pub struct MeResponse {
     pub auth_method: String,
     /// Scopes de la API key (solo con `api_key`).
     pub scopes: Option<Vec<String>>,
+}
+
+/// Scope que quien consulta puede conceder a una API key.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeOption {
+    /// Identificador (`read:processes`, ...).
+    pub scope: String,
+    pub label: String,
+    /// `true` en los scopes `read:*`.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -119,6 +131,7 @@ pub struct RegisterRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InvitationInfo {
     pub email: String,
+    #[schema(value_type = crate::routes::users::UserRole)]
     pub role: String,
     pub organization_name: String,
     pub client_name: Option<String>,
@@ -382,6 +395,45 @@ async fn me(
     )?;
     let csrf = session_info.map(|Extension(i)| i.csrf_token);
     Ok(Json(build_me(&state, &p, csrf).await?))
+}
+
+/// Scopes que quien consulta puede conceder a una API key propia (según su rol). Vacío
+/// para `CLIENT` y con una API key (las claves se crean solo con sesión de navegador).
+#[utoipa::path(
+    get, path = "/auth/scopes", tag = "auth",
+    responses(
+        (status = 200, body = Vec<ScopeOption>),
+        (status = 401, body = ErrorBody),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+async fn grantable_scopes(Auth(p): Auth) -> AppResult<Json<Vec<ScopeOption>>> {
+    let may_create = can(
+        &p,
+        Action::Create,
+        &Resource::Kind {
+            org_id: p.org_id.clone(),
+            kind: Kind::ApiKey,
+        },
+    )
+    .is_ok();
+    // Las claves solo se crean con sesión de navegador (`POST /api/api-keys`): con una API
+    // key o sin permiso para crearlas (`CLIENT`), no hay nada que conceder.
+    let scopes = if may_create && p.api_key_id.is_none() {
+        Scope::grantable_by(&p)
+    } else {
+        Vec::new()
+    };
+    Ok(Json(
+        scopes
+            .into_iter()
+            .map(|s| ScopeOption {
+                scope: s.as_str().to_owned(),
+                label: s.label().to_owned(),
+                read_only: s.is_read(),
+            })
+            .collect(),
+    ))
 }
 
 #[utoipa::path(

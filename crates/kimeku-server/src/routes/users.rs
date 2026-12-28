@@ -169,6 +169,25 @@ async fn ensure_client(conn: &mut PgConnection, org_id: &str, client_id: &str) -
 
 // ───────────────────────── Tipos ─────────────────────────
 
+/// Rol de un usuario (ver `kimeku_authz::Role`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum UserRole {
+    Admin,
+    Editor,
+    Viewer,
+    Client,
+}
+
+/// Estado de una invitación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InvitationStatus {
+    Pending,
+    Accepted,
+    Expired,
+}
+
 /// Usuario tal como lo expone la API (sin secretos).
 #[derive(Debug, Clone, Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -176,7 +195,7 @@ pub struct UserView {
     pub id: String,
     pub name: String,
     pub email: String,
-    /// `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`
+    #[schema(value_type = UserRole)]
     pub role: String,
     pub client_id: Option<String>,
     /// Cuenta de servicio (sin login; solo API keys).
@@ -234,6 +253,7 @@ pub struct UserPage {
 pub struct UpdateUserRequest {
     pub name: Option<String>,
     /// Solo ADMIN.
+    #[schema(value_type = Option<UserRole>)]
     pub role: Option<String>,
     /// Solo ADMIN. Obligatorio si el rol resultante es `CLIENT`; se ignora en otro caso.
     pub client_id: Option<String>,
@@ -246,10 +266,11 @@ pub struct UpdateUserRequest {
 pub struct InvitationView {
     pub id: String,
     pub email: String,
+    #[schema(value_type = UserRole)]
     pub role: String,
     pub client_id: Option<String>,
     pub invited_by: Option<String>,
-    /// `pending` | `accepted` | `expired`
+    #[schema(value_type = InvitationStatus)]
     pub status: String,
     pub expires_at: String,
     pub accepted_at: Option<String>,
@@ -272,7 +293,7 @@ const INVITATION_VIEW_COLUMNS: &str = concat!(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateInvitationRequest {
     pub email: String,
-    /// `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`
+    #[schema(value_type = UserRole)]
     pub role: String,
     /// Obligatorio si `role = CLIENT`.
     pub client_id: Option<String>,

@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useMe } from "@/api/auth"
 import { api, type Schemas, unwrap } from "@/api/client"
 
-export type Role = "ADMIN" | "EDITOR" | "VIEWER" | "CLIENT"
+export type Role = Schemas["UserRole"]
 export type Session = Schemas["MeResponse"] & { role: Role }
 
 export const ROLE_LABEL: Record<Role, string> = {

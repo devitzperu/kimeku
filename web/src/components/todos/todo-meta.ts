@@ -1,7 +1,7 @@
 import type { Schemas } from "@/api/client"
 
 export type Todo = Schemas["TodoView"]
-export type TodoStatus = "PENDING" | "IN_PROGRESS" | "COMPLETED" | "CANCELLED"
+export type TodoStatus = Schemas["TodoStatus"]
 export type TransitionAction = "start" | "pause" | "complete" | "reopen" | "cancel"
 
 export const STATUS_META: Record<TodoStatus, { label: string; variant: "default" | "info" | "success" | "outline" }> = {

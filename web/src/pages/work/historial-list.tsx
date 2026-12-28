@@ -1,6 +1,7 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { Clock, Loader2, Play } from "lucide-react"
+import type { Schemas } from "@/api/client"
 import { useHistorialList } from "@/api/historial"
 import { useRole, useUsers } from "@/api/lookups"
 import { EmptyState } from "@/components/layout/empty-state"
@@ -14,7 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { SECTIONS } from "@/pages/sections"
 
 const ALL = "__all__"
-const STATUSES = [
+const STATUSES: { value: Schemas["HistorialStatus"]; label: string }[] = [
   { value: "PENDING", label: "Pendiente" },
   { value: "IN_PROGRESS", label: "En curso" },
   { value: "COMPLETED", label: "Completado" },
@@ -57,7 +58,7 @@ export function HistorialListPage() {
           noneLabel="Todos los procesos"
           ariaLabel="Filtrar por proceso"
         />
-        <Select value={filters.status ?? ALL} onValueChange={(v) => setFilter({ status: v === ALL ? undefined : v })}>
+        <Select value={filters.status ?? ALL} onValueChange={(v) => setFilter({ status: STATUSES.find((st) => st.value === v)?.value })}>
           <SelectTrigger aria-label="Filtrar por estado">
             <SelectValue />
           </SelectTrigger>

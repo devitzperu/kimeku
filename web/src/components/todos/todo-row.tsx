@@ -26,7 +26,7 @@ export function TodoRow({
   onDelete?: (todo: Todo) => void
   showOwner?: boolean
 }) {
-  const Icon = STATUS_ICON[todo.status as keyof typeof STATUS_ICON] ?? Circle
+  const Icon = STATUS_ICON[todo.status] ?? Circle
   const done = todo.status === "COMPLETED" || todo.status === "CANCELLED"
   const overdue = isOverdue(todo)
   const transitions = canEdit ? availableTransitions(todo.status) : []

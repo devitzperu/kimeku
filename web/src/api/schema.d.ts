@@ -18,6 +18,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/activity/feed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Actividad reciente de lo que quien consulta puede ver: procesos visibles (regla de
+         *     áreas), bitácoras que puede leer, y actividades e historiales propios y de sus
+         *     subordinados en el organigrama. Nunca de otra organización. `CLIENT`: 403.
+         *     La autorización se resuelve en la consulta SQL. Sin antes/después (usar la línea de
+         *     tiempo de cada entidad).
+         */
+        get: operations["activity_feed"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/api-keys": {
         parameters: {
             query?: never;
@@ -234,6 +257,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/scopes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scopes que quien consulta puede conceder a una API key propia (según su rol). Vacío
+         *     para `CLIENT` y con una API key (las claves se crean solo con sesión de navegador).
+         */
+        get: operations["grantable_scopes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/bitacora": {
         parameters: {
             query?: never;
@@ -305,6 +348,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/bitacora/{id}/versions/{a}/diff/{b}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Diferencias por campo entre dos versiones (diff por líneas en título y descripción).
+         *     `a` y `b` son números de versión o `current`.
+         */
+        get: operations["diff_bitacora_versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/bitacora/{id}/versions/{version}": {
         parameters: {
             query?: never;
@@ -316,6 +379,28 @@ export interface paths {
         get: operations["bitacora_get_version"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bitacora/{id}/versions/{version}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restaura título, descripción y procesos vinculados de una versión anterior como una
+         *     versión nueva (`restored`). Mismos permisos que editar. Solo se vuelven a vincular los
+         *     procesos que siguen existiendo y que quien restaura puede ver (el resto se informa en
+         *     `skippedProcessIds`). Los adjuntos no se restauran.
+         */
+        post: operations["restore_bitacora_version"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1017,7 +1102,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Un nodo (usuarios internos). */
         get: operations["get_node"];
         /** Edita nombre, cargo y usuario vinculado (ADMIN). */
         put: operations["update_node"];
@@ -1040,6 +1124,27 @@ export interface paths {
         put?: never;
         /** Mueve un nodo a otro padre y/o posición (ADMIN). Rechaza ciclos (400). */
         post: operations["move_node"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/org-nodes/subordinates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Un nodo (usuarios internos).
+         *     Usuarios por debajo de quien consulta en el organigrama (recursivo, sin incluirse).
+         *     Vacío si no está en el organigrama.
+         */
+        get: operations["list_subordinates"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1555,6 +1660,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/todos/{id}/start-historial": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inicia un historial (ejecución paso a paso) del proceso vinculado a la actividad, con su
+         *     título, y lo vincula. Solo el dueño; la actividad debe tener un proceso visible y estar
+         *     `PENDING` (pasa a `IN_PROGRESS` con un evento `STARTED`) o `IN_PROGRESS`. Queda en la
+         *     trazabilidad de la actividad (`historial_started`) y del historial (`created`).
+         */
+        post: operations["start_historial_from_todo"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/todos/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conteo por estado de mis actividades, o con `?team=true` de las de mis subordinados en el
+         *     organigrama (para el panel de inicio).
+         */
+        get: operations["todo_counts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/todos/quick": {
         parameters: {
             query?: never;
@@ -1680,27 +1827,12 @@ export interface components {
             name: string;
             password: string;
         };
-        /** @description Entrada de la línea de tiempo. */
-        ActivityEntry: {
-            action: string;
-            actorId?: string | null;
-            /** @description `user` | `api_key` | `system` */
-            actorKind: string;
-            actorName?: string | null;
-            after?: unknown;
-            before?: unknown;
-            createdAt: string;
-            /** Format: int64 */
-            id: number;
-            reason?: string | null;
-        };
         /** @description Una entrada de `activity_log`. */
         ActivityItem: {
             /** @description `created` | `updated` | `moved` | `reordered` | `deleted` | `restored` | ... */
             action: string;
             actorId?: string | null;
-            /** @description `user` | `api_key` | `system` */
-            actorKind: string;
+            actorKind: components["schemas"]["ActorKind"];
             actorName?: string | null;
             after?: Record<string, never> | null;
             apiKeyId?: string | null;
@@ -1725,6 +1857,11 @@ export interface components {
              */
             nextCursor?: number | null;
         };
+        /**
+         * @description Quién hizo un cambio.
+         * @enum {string}
+         */
+        ActorKind: "user" | "api_key" | "system";
         ActorRef: {
             id: string;
             name: string;
@@ -1756,7 +1893,7 @@ export interface components {
             addedAt: string;
             email: string;
             name: string;
-            role: string;
+            role: components["schemas"]["UserRole"];
             userId: string;
         };
         AreaMemberList: {
@@ -1790,14 +1927,34 @@ export interface components {
             /** @description URL de descarga (la autorización se verifica al descargar). */
             url: string;
         };
+        /** @description Adjunto tal como queda en una instantánea de bitácora. */
+        BitacoraAttachmentSnapshot: {
+            /** @default  */
+            fileId: string;
+            /** @default  */
+            mimeType: string;
+            /** @default  */
+            originalName: string;
+            /**
+             * Format: int64
+             * @default 0
+             */
+            sizeBytes: number;
+        };
         BitacoraDetail: {
             attachments: components["schemas"]["AttachmentView"][];
             authorId?: string | null;
             authorName?: string | null;
+            /** @description Si puede borrarla (ADMIN). */
+            canDelete: boolean;
+            /** @description Si quien consulta puede editarla (autor EDITOR+ o ADMIN). */
+            canEdit: boolean;
+            /** @description Si puede restaurar una versión anterior (mismas reglas que editar). */
+            canRestore: boolean;
             createdAt: string;
             description?: string | null;
             id: string;
-            processes: components["schemas"]["ProcessRef"][];
+            processes: components["schemas"]["LinkedProcess"][];
             title: string;
             updatedAt: string;
             /** Format: int32 */
@@ -1809,6 +1966,45 @@ export interface components {
             items: components["schemas"]["BitacoraSummary"][];
             nextCursor?: string | null;
         };
+        /** @description Resultado de restaurar una versión. */
+        BitacoraRestoreResult: {
+            bitacora: components["schemas"]["BitacoraDetail"];
+            /**
+             * Format: int32
+             * @description Versión restaurada.
+             */
+            restoredFrom: number;
+            /**
+             * @description Procesos de esa versión que no se volvieron a vincular (ya no existen o quien
+             *     restaura no puede verlos).
+             */
+            skippedProcessIds: string[];
+        };
+        /**
+         * @description Estado completo de una bitácora: lo que se guarda en `bitacora_versions.data` y en
+         *     `activity_log` (antes/después).
+         */
+        BitacoraSnapshot: {
+            /** @default [] */
+            attachments: components["schemas"]["BitacoraAttachmentSnapshot"][];
+            /** @default null */
+            authorId: string | null;
+            /** @default null */
+            description: string | null;
+            /**
+             * @description Procesos vinculados (ordenados por id).
+             * @default []
+             */
+            processIds: string[];
+            /** @default  */
+            title: string;
+            /**
+             * Format: int32
+             * @description Número de versión de este estado.
+             * @default 0
+             */
+            version: number;
+        };
         BitacoraSummary: {
             /** Format: int64 */
             attachmentCount: number;
@@ -1816,7 +2012,7 @@ export interface components {
             authorName?: string | null;
             createdAt: string;
             id: string;
-            processes: components["schemas"]["ProcessRef"][];
+            processes: components["schemas"]["LinkedProcess"][];
             title: string;
             updatedAt: string;
             /** Format: int32 */
@@ -1825,7 +2021,7 @@ export interface components {
         BitacoraVersionDetail: {
             createdAt: string;
             /** @description Instantánea: título, descripción, procesos y adjuntos de esa versión. */
-            data: unknown;
+            data: components["schemas"]["BitacoraSnapshot"];
             editedBy?: string | null;
             editedByName?: string | null;
             id: string;
@@ -2012,8 +2208,7 @@ export interface components {
              * @description Validez en horas (por defecto 72, máximo 720).
              */
             expiresInHours?: number | null;
-            /** @description `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT` */
-            role: string;
+            role: components["schemas"]["UserRole"];
         };
         CreateKeyRequest: {
             /**
@@ -2119,6 +2314,31 @@ export interface components {
             triggeredBy: string;
             triggeredByUser?: string | null;
         };
+        /** @description Entrada del feed: qué pasó, sobre qué y quién (sin antes/después). */
+        FeedItem: {
+            action: string;
+            actorId?: string | null;
+            actorKind: components["schemas"]["ActorKind"];
+            actorName?: string | null;
+            /** @description RFC 3339 (UTC). */
+            createdAt: string;
+            entityId: string;
+            /** @description Título actual de la entidad. */
+            entityTitle?: string | null;
+            /** @description `process` | `bitacora` | `todo` | `historial` */
+            entityType: string;
+            /** Format: int64 */
+            id: number;
+            reason?: string | null;
+        };
+        FeedPage: {
+            items: components["schemas"]["FeedItem"][];
+            /**
+             * Format: int64
+             * @description Pasar como `cursor` para la página siguiente; `null` si no hay más.
+             */
+            nextCursor?: number | null;
+        };
         /** @description Un campo que cambió. */
         FieldChange: {
             field: string;
@@ -2174,6 +2394,15 @@ export interface components {
             version: string;
         };
         HistorialDetail: components["schemas"]["HistorialSummary"] & {
+            /** @description Si puede comentar y adjuntar en los pasos. */
+            canComment: boolean;
+            /** @description Si puede borrarlo (ADMIN). */
+            canDelete: boolean;
+            /**
+             * @description Si quien consulta puede iniciar/terminar/cancelar y avanzar pasos (dueño, su
+             *     superior en el organigrama o ADMIN; siempre EDITOR+).
+             */
+            canExecute: boolean;
             notes?: string | null;
             steps: components["schemas"]["HistorialStep"][];
         };
@@ -2181,6 +2410,11 @@ export interface components {
             items: components["schemas"]["HistorialSummary"][];
             nextCursor?: string | null;
         };
+        /**
+         * @description Estado de un historial.
+         * @enum {string}
+         */
+        HistorialStatus: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "CANCELLED";
         HistorialStep: {
             attachments: components["schemas"]["AttachmentView"][];
             comments: components["schemas"]["StepComment"][];
@@ -2192,9 +2426,13 @@ export interface components {
             processId: string;
             processTitle: string;
             startedAt?: string | null;
-            /** @description `PENDING` | `IN_PROGRESS` | `COMPLETED` | `SKIPPED` */
-            status: string;
+            status: components["schemas"]["HistorialStepStatus"];
         };
+        /**
+         * @description Estado de un paso de un historial.
+         * @enum {string}
+         */
+        HistorialStepStatus: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "SKIPPED";
         HistorialSummary: {
             createdAt: string;
             finishedAt?: string | null;
@@ -2206,8 +2444,7 @@ export interface components {
             /** Format: int32 */
             processVersion?: number | null;
             startedAt?: string | null;
-            /** @description `PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED` */
-            status: string;
+            status: components["schemas"]["HistorialStatus"];
             /** Format: int64 */
             stepsDone: number;
             /** Format: int64 */
@@ -2231,8 +2468,13 @@ export interface components {
             email: string;
             expiresAt: string;
             organizationName: string;
-            role: string;
+            role: components["schemas"]["UserRole"];
         };
+        /**
+         * @description Estado de una invitación.
+         * @enum {string}
+         */
+        InvitationStatus: "pending" | "accepted" | "expired";
         InvitationView: {
             acceptedAt?: string | null;
             clientId?: string | null;
@@ -2241,9 +2483,8 @@ export interface components {
             expiresAt: string;
             id: string;
             invitedBy?: string | null;
-            role: string;
-            /** @description `pending` | `accepted` | `expired` */
-            status: string;
+            role: components["schemas"]["UserRole"];
+            status: components["schemas"]["InvitationStatus"];
         };
         LineChange: {
             tag: components["schemas"]["LineTag"];
@@ -2254,6 +2495,10 @@ export interface components {
          * @enum {string}
          */
         LineTag: "equal" | "delete" | "insert";
+        LinkedProcess: {
+            id: string;
+            title: string;
+        };
         LoginRequest: {
             email: string;
             password: string;
@@ -2270,8 +2515,7 @@ export interface components {
             id: string;
             name: string;
             orgId: string;
-            /** @description `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT` */
-            role: string;
+            role: components["schemas"]["UserRole"];
             /** @description Scopes de la API key (solo con `api_key`). */
             scopes?: string[] | null;
         };
@@ -2353,8 +2597,7 @@ export interface components {
             id: string;
             /** @description Título del proceso vinculado, solo si ese proceso está compartido con el cliente. */
             processTitle?: string | null;
-            /** @description PENDING | IN_PROGRESS | COMPLETED | CANCELLED */
-            status: string;
+            status: components["schemas"]["TodoStatus"];
             title: string;
         };
         /** @description Detalle de un proceso. */
@@ -2364,6 +2607,8 @@ export interface components {
             attachments: components["schemas"]["AttachmentView"][];
             /** @description Ancestros visibles, de la raíz al padre. */
             breadcrumbs: components["schemas"]["ProcessRef"][];
+            /** @description Si quien consulta puede borrarlo (ADMIN). */
+            canDelete: boolean;
             /** @description Si quien consulta puede editarlo. */
             canEdit: boolean;
             /** @description Hijos visibles, en orden. */
@@ -2462,6 +2707,23 @@ export interface components {
             responsibleUserId?: string | null;
             title: string;
         };
+        ProcessVersionDetail: {
+            createdAt?: string | null;
+            current: boolean;
+            data: components["schemas"]["ProcessSnapshot"];
+            editedBy?: string | null;
+            note?: string | null;
+            /** Format: int32 */
+            version: number;
+        };
+        ProcessVersionSummary: {
+            createdAt: string;
+            editedBy?: string | null;
+            editedByName?: string | null;
+            note?: string | null;
+            /** Format: int32 */
+            version: number;
+        };
         /**
          * @description Proveedor Git soportado.
          * @enum {string}
@@ -2523,6 +2785,14 @@ export interface components {
             /** @description Entrada de la ejecución (máx. 1 MiB). */
             input?: unknown;
         };
+        /** @description Scope que quien consulta puede conceder a una API key. */
+        ScopeOption: {
+            label: string;
+            /** @description `true` en los scopes `read:*`. */
+            readOnly: boolean;
+            /** @description Identificador (`read:processes`, ...). */
+            scope: string;
+        };
         SearchHit: {
             href: string;
             id: string;
@@ -2536,6 +2806,17 @@ export interface components {
         };
         SearchResults: {
             results: components["schemas"]["SearchHit"][];
+        };
+        /** @description Cuerpo opcional de `start-historial`. */
+        StartHistorialInput: {
+            /** @description Notas iniciales del historial. */
+            notes?: string | null;
+        };
+        /** @description Resultado de iniciar un historial desde una actividad. */
+        StartHistorialResult: {
+            /** @description Id del historial creado (`GET /api/historial/{id}`). */
+            historialId: string;
+            todo: components["schemas"]["TodoView"];
         };
         StepComment: {
             authorId?: string | null;
@@ -2553,6 +2834,19 @@ export interface components {
         StepTransition: {
             /** @description Nota del paso (motivo al omitir, resultado al terminar). */
             notes?: string | null;
+        };
+        /** @description Usuario por debajo de quien consulta en el organigrama. */
+        Subordinate: {
+            email: string;
+            name: string;
+            role: components["schemas"]["UserRole"];
+            /** @description Puesto (título del nodo del organigrama). */
+            title?: string | null;
+            userId: string;
+        };
+        SubordinateList: {
+            /** @description Ordenados por nombre. Sin usuarios desactivados. */
+            items: components["schemas"]["Subordinate"][];
         };
         SubscriptionCreated: {
             id: string;
@@ -2610,14 +2904,54 @@ export interface components {
             userId: string;
             userName: string;
         };
+        /** @description Entrada de la línea de tiempo. */
+        TimelineEntry: {
+            action: string;
+            actorId?: string | null;
+            actorKind: components["schemas"]["ActorKind"];
+            actorName?: string | null;
+            after?: unknown;
+            before?: unknown;
+            createdAt: string;
+            /** Format: int64 */
+            id: number;
+            reason?: string | null;
+        };
+        TimelinePage: {
+            items: components["schemas"]["TimelineEntry"][];
+            /** @description Pasar como `cursor` para la página siguiente (más antigua). `null` si no hay más. */
+            nextCursor?: string | null;
+        };
+        /** @description Conteo de mis actividades (o las de mi equipo) por estado. */
+        TodoCounts: {
+            /** Format: int64 */
+            cancelled: number;
+            /** Format: int64 */
+            completed: number;
+            /** Format: int64 */
+            inProgress: number;
+            /**
+             * Format: int64
+             * @description Pendientes o en curso con vencimiento pasado.
+             */
+            overdue: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description Tipo de evento de la línea de tiempo de una actividad.
+         * @enum {string}
+         */
+        TodoEventType: "CREATED" | "STARTED" | "PAUSED" | "COMPLETED" | "REOPENED" | "CANCELLED";
         TodoEventView: {
             actor?: components["schemas"]["ActorRef"] | null;
             /** Format: date-time */
             createdAt: string;
             id: string;
             reason?: string | null;
-            /** @description CREATED | STARTED | PAUSED | COMPLETED | REOPENED | CANCELLED */
-            type: string;
+            type: components["schemas"]["TodoEventType"];
         };
         /** @description Creación o reemplazo completo (PUT). */
         TodoInput: {
@@ -2627,8 +2961,7 @@ export interface components {
             description?: string | null;
             /** Format: date-time */
             dueAt?: string | null;
-            /** Format: int32 */
-            priority?: number | null;
+            priority?: components["schemas"]["TodoPriority"] | null;
             processId?: string | null;
             rrule?: string | null;
             /** Format: date-time */
@@ -2650,8 +2983,7 @@ export interface components {
             description?: string | null;
             /** Format: date-time */
             dueAt?: string | null;
-            /** Format: int32 */
-            priority?: number | null;
+            priority?: components["schemas"]["TodoPriority"] | null;
             processId?: string | null;
             rrule?: string | null;
             /** Format: date-time */
@@ -2660,12 +2992,27 @@ export interface components {
             title?: string | null;
             visibleToClient?: boolean | null;
         };
+        /**
+         * Format: int32
+         * @description 0 (normal), 1 (media), 2 (alta)
+         * @enum {integer}
+         */
+        TodoPriority: 0 | 1 | 2;
+        /**
+         * @description Estado de una actividad.
+         * @enum {string}
+         */
+        TodoStatus: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "CANCELLED";
         /** @description Actividad tal como la ve un usuario interno. */
         TodoView: {
             /** Format: date-time */
             alarmAt?: string | null;
             /** Format: date-time */
             alarmSentAt?: string | null;
+            /** @description Si quien consulta puede editarla o borrarla (solo el dueño). */
+            canEdit: boolean;
+            /** @description Si puede cambiar su estado (`start`, `complete`, ...; solo el dueño). */
+            canTransition: boolean;
             clientId?: string | null;
             clientName?: string | null;
             /** Format: date-time */
@@ -2675,16 +3022,18 @@ export interface components {
             description?: string | null;
             /** Format: date-time */
             dueAt?: string | null;
+            /**
+             * @description Historial (ejecución del proceso) iniciado desde esta actividad, si quien consulta
+             *     puede verlo.
+             */
+            historialId?: string | null;
+            historialStatus?: components["schemas"]["HistorialStatus"] | null;
             id: string;
             ownerId: string;
             ownerName: string;
             /** @description Raíz de la serie si es una ocurrencia de una actividad recurrente. */
             parentTodoId?: string | null;
-            /**
-             * Format: int32
-             * @description 0 (normal) a 2 (alta)
-             */
-            priority: number;
+            priority: components["schemas"]["TodoPriority"];
             /** @description Solo si quien consulta puede ver el proceso. */
             processId?: string | null;
             processTitle?: string | null;
@@ -2692,8 +3041,7 @@ export interface components {
             rrule?: string | null;
             /** Format: date-time */
             rruleUntil?: string | null;
-            /** @description PENDING | IN_PROGRESS | COMPLETED | CANCELLED */
-            status: string;
+            status: components["schemas"]["TodoStatus"];
             tags: components["schemas"]["TagRef"][];
             title: string;
             /** Format: date-time */
@@ -2794,8 +3142,7 @@ export interface components {
             /** @description Solo ADMIN. `true` desactiva la cuenta (y cierra sus sesiones). */
             disabled?: boolean | null;
             name?: string | null;
-            /** @description Solo ADMIN. */
-            role?: string | null;
+            role?: components["schemas"]["UserRole"] | null;
         };
         UploadedFile: {
             id: string;
@@ -2817,6 +3164,11 @@ export interface components {
             items: components["schemas"]["UserView"][];
             nextCursor?: string | null;
         };
+        /**
+         * @description Rol de un usuario (ver `kimeku_authz::Role`).
+         * @enum {string}
+         */
+        UserRole: "ADMIN" | "EDITOR" | "VIEWER" | "CLIENT";
         /** @description Usuario tal como lo expone la API (sin secretos). */
         UserView: {
             areaIds: string[];
@@ -2829,8 +3181,7 @@ export interface components {
             isService: boolean;
             lastLoginAt?: string | null;
             name: string;
-            /** @description `ADMIN` | `EDITOR` | `VIEWER` | `CLIENT` */
-            role: string;
+            role: components["schemas"]["UserRole"];
         };
         VapidPublicKey: {
             /** @description `false` si el servidor no tiene VAPID configurado (no hay alarmas push). */
@@ -2838,14 +3189,10 @@ export interface components {
             /** @description Clave pública VAPID (base64url) para `pushManager.subscribe({applicationServerKey})`. */
             publicKey?: string | null;
         };
-        VersionDetail: {
-            createdAt?: string | null;
-            current: boolean;
-            data: components["schemas"]["ProcessSnapshot"];
-            editedBy?: string | null;
-            note?: string | null;
-            /** Format: int32 */
-            version: number;
+        VersionDetail: components["schemas"]["VersionSummary"] & {
+            edges: Record<string, never>[];
+            nodes: Record<string, never>[];
+            triggers: Record<string, never>[];
         };
         VersionDiff: {
             changes: components["schemas"]["FieldChange"][];
@@ -2861,12 +3208,14 @@ export interface components {
              */
             currentVersion: number;
             /** @description Versiones anteriores, de la más reciente a la más antigua. */
-            items: components["schemas"]["VersionSummary"][];
+            items: components["schemas"]["ProcessVersionSummary"][];
         };
         VersionSummary: {
             createdAt: string;
+            /** @description Es la versión vigente. */
+            current: boolean;
             editedBy?: string | null;
-            editedByName?: string | null;
+            name: string;
             note?: string | null;
             /** Format: int32 */
             version: number;
@@ -2928,6 +3277,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    activity_feed: {
+        parameters: {
+            query?: {
+                /** @description `nextCursor` de la página anterior. */
+                cursor?: number;
+                /** @description Por defecto 50, máximo 200. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedPage"];
                 };
             };
             401: {
@@ -3813,6 +4202,33 @@ export interface operations {
             };
         };
     };
+    grantable_scopes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeOption"][];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     list_bitacoras: {
         parameters: {
             query?: {
@@ -4035,7 +4451,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ActivityPage"];
+                    "application/json": components["schemas"]["TimelinePage"];
                 };
             };
             401: {
@@ -4085,6 +4501,43 @@ export interface operations {
             };
         };
     };
+    diff_bitacora_versions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Versión de origen (número o `current`) */
+                a: string;
+                /** @description Versión de destino (número o `current`) */
+                b: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionDiff"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     bitacora_get_version: {
         parameters: {
             query?: never;
@@ -4106,6 +4559,54 @@ export interface operations {
                 };
             };
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    restore_bitacora_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BitacoraRestoreResult"];
+                };
+            };
+            /** @description Es la versión vigente */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No es el autor ni ADMIN */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5419,8 +5920,7 @@ export interface operations {
                 limit?: number;
                 ownerId?: string;
                 processId?: string;
-                /** @description `PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED` */
-                status?: string;
+                status?: components["schemas"]["HistorialStatus"];
             };
             header?: never;
             path?: never;
@@ -5588,7 +6088,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ActivityPage"];
+                    "application/json": components["schemas"]["TimelinePage"];
                 };
             };
             401: {
@@ -6537,6 +7037,41 @@ export interface operations {
             };
         };
     };
+    list_subordinates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubordinateList"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     portal_list_processes: {
         parameters: {
             query?: never;
@@ -7429,7 +7964,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VersionDetail"];
+                    "application/json": components["schemas"]["ProcessVersionDetail"];
                 };
             };
             401: {
@@ -7976,8 +8511,7 @@ export interface operations {
                 /** @description Por defecto 50, máximo 200. */
                 limit?: number;
                 processId?: string;
-                /** @description PENDING | IN_PROGRESS | COMPLETED | CANCELLED */
-                status?: string;
+                status?: components["schemas"]["TodoStatus"];
                 tagId?: string;
             };
             header?: never;
@@ -8382,6 +8916,112 @@ export interface operations {
             };
         };
     };
+    start_historial_from_todo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Opcional */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["StartHistorialInput"] | null;
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartHistorialResult"];
+                };
+            };
+            /** @description Sin proceso o proceso no visible */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Ya tiene historial o está terminada */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    todo_counts: {
+        parameters: {
+            query?: {
+                /** @description `true`: las de mis subordinados en el organigrama (sin incluir las mías). */
+                team?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TodoCounts"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     quick_add: {
         parameters: {
             query?: never;
@@ -8436,7 +9076,7 @@ export interface operations {
                 dueTo?: string;
                 /** @description Usuario raíz del equipo (por defecto, quien consulta). */
                 rootUserId?: string;
-                status?: string;
+                status?: components["schemas"]["TodoStatus"];
             };
             header?: never;
             path?: never;

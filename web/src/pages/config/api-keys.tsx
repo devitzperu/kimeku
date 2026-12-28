@@ -4,7 +4,7 @@ import { KeyRound, Loader2, Plus, XCircle } from "lucide-react"
 import { toast } from "sonner"
 import { api, type Schemas, unwrap } from "@/api/client"
 import { errorMessage } from "@/api/query"
-import { qk, type Role, useSession } from "@/components/admin/catalog"
+import { qk, useSession } from "@/components/admin/catalog"
 import { ConfirmDialog } from "@/components/admin/confirm-dialog"
 import { Field, FormError } from "@/components/admin/field"
 import { relativeTime } from "@/components/admin/format"
@@ -22,30 +22,9 @@ import { formatDate, formatDateTime } from "@/lib/utils"
 
 type ApiKey = Schemas["ApiKeyView"]
 
-/** Scopes de `kimeku_authz::Scope`, con su descripción. */
-export const SCOPES = [
-  { id: "read:processes", label: "Leer procesos y catálogos" },
-  { id: "write:processes", label: "Crear y editar procesos" },
-  { id: "read:bitacora", label: "Leer bitácora" },
-  { id: "write:bitacora", label: "Escribir en la bitácora" },
-  { id: "read:historial", label: "Leer historial de ejecuciones" },
-  { id: "write:historial", label: "Registrar ejecuciones" },
-  { id: "read:todos", label: "Leer actividades" },
-  { id: "write:todos", label: "Crear y editar actividades" },
-  { id: "read:flows", label: "Leer flujos" },
-  { id: "write:flows", label: "Editar flujos" },
-  { id: "execute:flows", label: "Ejecutar flujos" },
-  { id: "read:files", label: "Descargar archivos" },
-  { id: "write:files", label: "Subir archivos" },
-  { id: "admin", label: "Administración (todo)" },
-] as const
-
-/** Igual que `Scope::allowed_for_role` del servidor. */
-export function scopeAllowedForRole(scope: string, role: Role): boolean {
-  if (role === "ADMIN") return true
-  if (role === "EDITOR") return scope !== "admin"
-  if (role === "VIEWER") return scope.startsWith("read:")
-  return false
+/** Scopes que la persona puede conceder, con su descripción (`GET /api/auth/scopes`, según su rol). */
+function useGrantableScopes() {
+  return useQuery({ queryKey: ["auth", "scopes"], queryFn: () => unwrap(api.GET("/api/auth/scopes")), staleTime: 5 * 60_000 })
 }
 
 function keyStatus(k: ApiKey, now = Date.now()): { label: string; variant: "success" | "outline" | "warning" } {
@@ -158,7 +137,7 @@ export function ApiKeysPage() {
       </QueryState>
       <Dialog open={creating} onOpenChange={setCreating}>
         <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
-          {creating && me && <CreateKeyForm role={me.role} onDone={() => setCreating(false)} />}
+          {creating && <CreateKeyForm onDone={() => setCreating(false)} />}
         </DialogContent>
       </Dialog>
       <ConfirmDialog
@@ -173,9 +152,10 @@ export function ApiKeysPage() {
   )
 }
 
-export function CreateKeyForm({ role, onDone }: { role: Role; onDone: () => void }) {
+export function CreateKeyForm({ onDone }: { onDone: () => void }) {
   const qc = useQueryClient()
-  const allowed = SCOPES.filter((s) => scopeAllowedForRole(s.id, role))
+  const grantable = useGrantableScopes()
+  const allowed = grantable.data ?? []
   const [name, setName] = React.useState("")
   const [scopes, setScopes] = React.useState<string[]>([])
   const [expires, setExpires] = React.useState("")
@@ -232,18 +212,28 @@ export function CreateKeyForm({ role, onDone }: { role: Role; onDone: () => void
       </Field>
       <fieldset className="space-y-2">
         <legend className="text-sm font-medium">Scopes</legend>
+        {grantable.isPending ? (
+          <p className="flex items-center gap-2 text-xs text-fg-muted" aria-busy="true">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+            Cargando scopes…
+          </p>
+        ) : grantable.isError ? (
+          <FormError message={errorMessage(grantable.error)} />
+        ) : allowed.length === 0 ? (
+          <p className="text-xs text-fg-muted">Tu cuenta no puede conceder scopes.</p>
+        ) : null}
         <div className="grid gap-1.5 sm:grid-cols-2">
           {allowed.map((s) => {
-            const id = `scope-${s.id.replace(":", "-")}`
+            const id = `scope-${s.scope.replace(":", "-")}`
             return (
-              <div key={s.id} className="flex items-start gap-2">
+              <div key={s.scope} className="flex items-start gap-2">
                 <Checkbox
                   id={id}
-                  checked={scopes.includes(s.id)}
-                  onCheckedChange={(v) => setScopes((cur) => (v ? [...cur, s.id] : cur.filter((x) => x !== s.id)))}
+                  checked={scopes.includes(s.scope)}
+                  onCheckedChange={(v) => setScopes((cur) => (v ? [...cur, s.scope] : cur.filter((x) => x !== s.scope)))}
                 />
                 <label htmlFor={id} className="text-xs leading-tight">
-                  <span className="font-mono">{s.id}</span>
+                  <span className="font-mono">{s.scope}</span>
                   <span className="block text-fg-muted">{s.label}</span>
                 </label>
               </div>

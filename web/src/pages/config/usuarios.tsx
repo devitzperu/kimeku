@@ -104,7 +104,7 @@ export function UsuariosPage() {
                         <p className="text-xs text-fg-muted">{u.email}</p>
                       </TableCell>
                       <TableCell>
-                        <Badge variant={u.role === "ADMIN" ? "accent" : "default"}>{ROLE_LABEL[u.role as Role] ?? u.role}</Badge>
+                        <Badge variant={u.role === "ADMIN" ? "accent" : "default"}>{ROLE_LABEL[u.role] ?? u.role}</Badge>
                         {u.role === "CLIENT" && <p className="mt-0.5 text-xs text-fg-muted">{clientName(u.clientId) ?? "—"}</p>}
                       </TableCell>
                       <TableCell className="hidden text-xs text-fg-muted md:table-cell">{u.lastLoginAt ? relativeTime(u.lastLoginAt) : "Nunca"}</TableCell>
@@ -217,7 +217,7 @@ function UserForm({
   onCancel: () => void
 }) {
   const [name, setName] = React.useState(user.name)
-  const [role, setRole] = React.useState(user.role as Role)
+  const [role, setRole] = React.useState<Role>(user.role)
   const [clientId, setClientId] = React.useState(user.clientId ?? "")
   const [disabled, setDisabled] = React.useState(Boolean(user.disabledAt))
   const [pending, setPending] = React.useState(false)

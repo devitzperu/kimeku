@@ -121,6 +121,66 @@
         }
       }
     },
+    "/api/activity/feed": {
+      "get": {
+        "tags": [
+          "actividad"
+        ],
+        "summary": "Actividad reciente de lo que quien consulta puede ver: procesos visibles (regla de\náreas), bitácoras que puede leer, y actividades e historiales propios y de sus\nsubordinados en el organigrama. Nunca de otra organización. `CLIENT`: 403.\nLa autorización se resuelve en la consulta SQL. Sin antes/después (usar la línea de\ntiempo de cada entidad).",
+        "operationId": "activity_feed",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Por defecto 50, máximo 200.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`nextCursor` de la página anterior.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/api-keys": {
       "get": {
         "tags": [
@@ -1180,6 +1240,46 @@
         }
       }
     },
+    "/api/auth/scopes": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Scopes que quien consulta puede conceder a una API key propia (según su rol). Vacío\npara `CLIENT` y con una API key (las claves se crean solo con sesión de navegador).",
+        "operationId": "grantable_scopes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScopeOption"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/bitacora": {
       "get": {
         "tags": [
@@ -1452,7 +1552,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ActivityPage"
+                  "$ref": "#/components/schemas/TimelinePage"
                 }
               }
             }
@@ -1513,6 +1613,64 @@
         ]
       }
     },
+    "/api/bitacora/{id}/versions/{a}/diff/{b}": {
+      "get": {
+        "tags": [
+          "bitacora"
+        ],
+        "summary": "Diferencias por campo entre dos versiones (diff por líneas en título y descripción).\n`a` y `b` son números de versión o `current`.",
+        "operationId": "diff_bitacora_versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "a",
+            "in": "path",
+            "description": "Versión de origen (número o `current`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "b",
+            "in": "path",
+            "description": "Versión de destino (número o `current`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionDiff"
+                }
+              }
+            }
+          },
+          "401": {},
+          "404": {}
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/bitacora/{id}/versions/{version}": {
       "get": {
         "tags": [
@@ -1550,6 +1708,61 @@
             }
           },
           "401": {},
+          "404": {}
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/bitacora/{id}/versions/{version}/restore": {
+      "post": {
+        "tags": [
+          "bitacora"
+        ],
+        "summary": "Restaura título, descripción y procesos vinculados de una versión anterior como una\nversión nueva (`restored`). Mismos permisos que editar. Solo se vuelven a vincular los\nprocesos que siguen existiendo y que quien restaura puede ver (el resto se informa en\n`skippedProcessIds`). Los adjuntos no se restauran.",
+        "operationId": "restore_bitacora_version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BitacoraRestoreResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Es la versión vigente"
+          },
+          "401": {},
+          "403": {
+            "description": "No es el autor ni ADMIN"
+          },
           "404": {}
         },
         "security": [
@@ -2908,10 +3121,9 @@
           {
             "name": "status",
             "in": "query",
-            "description": "`PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED`",
             "required": false,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/HistorialStatus"
             }
           },
           {
@@ -3388,7 +3600,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ActivityPage"
+                  "$ref": "#/components/schemas/TimelinePage"
                 }
               }
             }
@@ -3851,12 +4063,49 @@
         }
       }
     },
+    "/api/org-nodes/subordinates": {
+      "get": {
+        "tags": [
+          "organigrama"
+        ],
+        "summary": "Un nodo (usuarios internos).\nUsuarios por debajo de quien consulta en el organigrama (recursivo, sin incluirse).\nVacío si no está en el organigrama.",
+        "operationId": "list_subordinates",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubordinateList"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/org-nodes/{id}": {
       "get": {
         "tags": [
           "organigrama"
         ],
-        "summary": "Un nodo (usuarios internos).",
         "operationId": "get_node",
         "parameters": [
           {
@@ -5245,7 +5494,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VersionDetail"
+                  "$ref": "#/components/schemas/ProcessVersionDetail"
                 }
               }
             }
@@ -5861,10 +6110,9 @@
           {
             "name": "status",
             "in": "query",
-            "description": "PENDING | IN_PROGRESS | COMPLETED | CANCELLED",
             "required": false,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/TodoStatus"
             }
           },
           {
@@ -6031,6 +6279,63 @@
         ]
       }
     },
+    "/api/todos/counts": {
+      "get": {
+        "tags": [
+          "todos"
+        ],
+        "summary": "Conteo por estado de mis actividades, o con `?team=true` de las de mis subordinados en el\norganigrama (para el panel de inicio).",
+        "operationId": "todo_counts",
+        "parameters": [
+          {
+            "name": "team",
+            "in": "query",
+            "description": "`true`: las de mis subordinados en el organigrama (sin incluir las mías).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TodoCounts"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/todos/quick": {
       "post": {
         "tags": [
@@ -6118,7 +6423,7 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/TodoStatus"
             }
           },
           {
@@ -6522,6 +6827,108 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/todos/{id}/start-historial": {
+      "post": {
+        "tags": [
+          "todos"
+        ],
+        "summary": "Inicia un historial (ejecución paso a paso) del proceso vinculado a la actividad, con su\ntítulo, y lo vincula. Solo el dueño; la actividad debe tener un proceso visible y estar\n`PENDING` (pasa a `IN_PROGRESS` con un evento `STARTED`) o `IN_PROGRESS`. Queda en la\ntrazabilidad de la actividad (`historial_started`) y del historial (`created`).",
+        "operationId": "start_historial_from_todo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Opcional",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/StartHistorialInput"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartHistorialResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Sin proceso o proceso no visible",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ya tiene historial o está terminada",
             "content": {
               "application/json": {
                 "schema": {
@@ -7200,52 +7607,6 @@
           }
         }
       },
-      "ActivityEntry": {
-        "type": "object",
-        "description": "Entrada de la línea de tiempo.",
-        "required": [
-          "id",
-          "action",
-          "actorKind",
-          "createdAt"
-        ],
-        "properties": {
-          "action": {
-            "type": "string"
-          },
-          "actorId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "actorKind": {
-            "type": "string",
-            "description": "`user` | `api_key` | `system`"
-          },
-          "actorName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "after": {},
-          "before": {},
-          "createdAt": {
-            "type": "string"
-          },
-          "id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
       "ActivityItem": {
         "type": "object",
         "description": "Una entrada de `activity_log`.",
@@ -7269,8 +7630,7 @@
             ]
           },
           "actorKind": {
-            "type": "string",
-            "description": "`user` | `api_key` | `system`"
+            "$ref": "#/components/schemas/ActorKind"
           },
           "actorName": {
             "type": [
@@ -7341,6 +7701,15 @@
             "description": "Pasar como `cursor` para la página siguiente; `null` si no hay más."
           }
         }
+      },
+      "ActorKind": {
+        "type": "string",
+        "description": "Quién hizo un cambio.",
+        "enum": [
+          "user",
+          "api_key",
+          "system"
+        ]
       },
       "ActorRef": {
         "type": "object",
@@ -7478,7 +7847,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           },
           "userId": {
             "type": "string"
@@ -7598,6 +7967,29 @@
           }
         }
       },
+      "BitacoraAttachmentSnapshot": {
+        "type": "object",
+        "description": "Adjunto tal como queda en una instantánea de bitácora.",
+        "properties": {
+          "fileId": {
+            "type": "string",
+            "default": ""
+          },
+          "mimeType": {
+            "type": "string",
+            "default": ""
+          },
+          "originalName": {
+            "type": "string",
+            "default": ""
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "default": 0
+          }
+        }
+      },
       "BitacoraDetail": {
         "type": "object",
         "required": [
@@ -7608,7 +8000,10 @@
           "attachments",
           "versionsCount",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "canEdit",
+          "canRestore",
+          "canDelete"
         ],
         "properties": {
           "attachments": {
@@ -7629,6 +8024,18 @@
               "null"
             ]
           },
+          "canDelete": {
+            "type": "boolean",
+            "description": "Si puede borrarla (ADMIN)."
+          },
+          "canEdit": {
+            "type": "boolean",
+            "description": "Si quien consulta puede editarla (autor EDITOR+ o ADMIN)."
+          },
+          "canRestore": {
+            "type": "boolean",
+            "description": "Si puede restaurar una versión anterior (mismas reglas que editar)."
+          },
           "createdAt": {
             "type": "string"
           },
@@ -7644,7 +8051,7 @@
           "processes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ProcessRef"
+              "$ref": "#/components/schemas/LinkedProcess"
             }
           },
           "title": {
@@ -7680,6 +8087,77 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "BitacoraRestoreResult": {
+        "type": "object",
+        "description": "Resultado de restaurar una versión.",
+        "required": [
+          "bitacora",
+          "restoredFrom",
+          "skippedProcessIds"
+        ],
+        "properties": {
+          "bitacora": {
+            "$ref": "#/components/schemas/BitacoraDetail"
+          },
+          "restoredFrom": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Versión restaurada."
+          },
+          "skippedProcessIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Procesos de esa versión que no se volvieron a vincular (ya no existen o quien\nrestaura no puede verlos)."
+          }
+        }
+      },
+      "BitacoraSnapshot": {
+        "type": "object",
+        "description": "Estado completo de una bitácora: lo que se guarda en `bitacora_versions.data` y en\n`activity_log` (antes/después).",
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BitacoraAttachmentSnapshot"
+            },
+            "default": []
+          },
+          "authorId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "processIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Procesos vinculados (ordenados por id).",
+            "default": []
+          },
+          "title": {
+            "type": "string",
+            "default": ""
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Número de versión de este estado.",
+            "default": 0
           }
         }
       },
@@ -7720,7 +8198,7 @@
           "processes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ProcessRef"
+              "$ref": "#/components/schemas/LinkedProcess"
             }
           },
           "title": {
@@ -7748,6 +8226,7 @@
             "type": "string"
           },
           "data": {
+            "$ref": "#/components/schemas/BitacoraSnapshot",
             "description": "Instantánea: título, descripción, procesos y adjuntos de esa versión."
           },
           "editedBy": {
@@ -8366,8 +8845,7 @@
             "description": "Validez en horas (por defecto 72, máximo 720)."
           },
           "role": {
-            "type": "string",
-            "description": "`ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`"
+            "$ref": "#/components/schemas/UserRole"
           }
         },
         "additionalProperties": false
@@ -8789,6 +9267,88 @@
           }
         }
       },
+      "FeedItem": {
+        "type": "object",
+        "description": "Entrada del feed: qué pasó, sobre qué y quién (sin antes/después).",
+        "required": [
+          "id",
+          "entityType",
+          "entityId",
+          "action",
+          "actorKind",
+          "createdAt"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actorKind": {
+            "$ref": "#/components/schemas/ActorKind"
+          },
+          "actorName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "RFC 3339 (UTC)."
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "entityTitle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Título actual de la entidad."
+          },
+          "entityType": {
+            "type": "string",
+            "description": "`process` | `bitacora` | `todo` | `historial`"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FeedPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedItem"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Pasar como `cursor` para la página siguiente; `null` si no hay más."
+          }
+        }
+      },
       "FieldChange": {
         "type": "object",
         "description": "Un campo que cambió.",
@@ -9019,9 +9579,24 @@
           {
             "type": "object",
             "required": [
-              "steps"
+              "steps",
+              "canExecute",
+              "canComment",
+              "canDelete"
             ],
             "properties": {
+              "canComment": {
+                "type": "boolean",
+                "description": "Si puede comentar y adjuntar en los pasos."
+              },
+              "canDelete": {
+                "type": "boolean",
+                "description": "Si puede borrarlo (ADMIN)."
+              },
+              "canExecute": {
+                "type": "boolean",
+                "description": "Si quien consulta puede iniciar/terminar/cancelar y avanzar pasos (dueño, su\nsuperior en el organigrama o ADMIN; siempre EDITOR+)."
+              },
               "notes": {
                 "type": [
                   "string",
@@ -9057,6 +9632,16 @@
             ]
           }
         }
+      },
+      "HistorialStatus": {
+        "type": "string",
+        "description": "Estado de un historial.",
+        "enum": [
+          "PENDING",
+          "IN_PROGRESS",
+          "COMPLETED",
+          "CANCELLED"
+        ]
       },
       "HistorialStep": {
         "type": "object",
@@ -9114,10 +9699,19 @@
             ]
           },
           "status": {
-            "type": "string",
-            "description": "`PENDING` | `IN_PROGRESS` | `COMPLETED` | `SKIPPED`"
+            "$ref": "#/components/schemas/HistorialStepStatus"
           }
         }
+      },
+      "HistorialStepStatus": {
+        "type": "string",
+        "description": "Estado de un paso de un historial.",
+        "enum": [
+          "PENDING",
+          "IN_PROGRESS",
+          "COMPLETED",
+          "SKIPPED"
+        ]
       },
       "HistorialSummary": {
         "type": "object",
@@ -9176,8 +9770,7 @@
             ]
           },
           "status": {
-            "type": "string",
-            "description": "`PENDING` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED`"
+            "$ref": "#/components/schemas/HistorialStatus"
           },
           "stepsDone": {
             "type": "integer",
@@ -9263,9 +9856,18 @@
             "type": "string"
           },
           "role": {
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           }
         }
+      },
+      "InvitationStatus": {
+        "type": "string",
+        "description": "Estado de una invitación.",
+        "enum": [
+          "pending",
+          "accepted",
+          "expired"
+        ]
       },
       "InvitationView": {
         "type": "object",
@@ -9309,11 +9911,10 @@
             ]
           },
           "role": {
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           },
           "status": {
-            "type": "string",
-            "description": "`pending` | `accepted` | `expired`"
+            "$ref": "#/components/schemas/InvitationStatus"
           }
         }
       },
@@ -9340,6 +9941,21 @@
           "delete",
           "insert"
         ]
+      },
+      "LinkedProcess": {
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
       },
       "LoginRequest": {
         "type": "object",
@@ -9405,8 +10021,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string",
-            "description": "`ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`"
+            "$ref": "#/components/schemas/UserRole"
           },
           "scopes": {
             "type": [
@@ -9695,8 +10310,7 @@
             "description": "Título del proceso vinculado, solo si ese proceso está compartido con el cliente."
           },
           "status": {
-            "type": "string",
-            "description": "PENDING | IN_PROGRESS | COMPLETED | CANCELLED"
+            "$ref": "#/components/schemas/TodoStatus"
           },
           "title": {
             "type": "string"
@@ -9721,7 +10335,8 @@
           "attachments",
           "children",
           "breadcrumbs",
-          "canEdit"
+          "canEdit",
+          "canDelete"
         ],
         "properties": {
           "areas": {
@@ -9743,6 +10358,10 @@
               "$ref": "#/components/schemas/ProcessRef"
             },
             "description": "Ancestros visibles, de la raíz al padre."
+          },
+          "canDelete": {
+            "type": "boolean",
+            "description": "Si quien consulta puede borrarlo (ADMIN)."
           },
           "canEdit": {
             "type": "boolean",
@@ -10060,6 +10679,78 @@
         },
         "additionalProperties": false
       },
+      "ProcessVersionDetail": {
+        "type": "object",
+        "required": [
+          "version",
+          "current",
+          "data"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ProcessSnapshot"
+          },
+          "editedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "ProcessVersionSummary": {
+        "type": "object",
+        "required": [
+          "version",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "editedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "editedByName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "ProviderKind": {
         "type": "string",
         "description": "Proveedor Git soportado.",
@@ -10273,6 +10964,28 @@
         },
         "additionalProperties": false
       },
+      "ScopeOption": {
+        "type": "object",
+        "description": "Scope que quien consulta puede conceder a una API key.",
+        "required": [
+          "scope",
+          "label",
+          "readOnly"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "`true` en los scopes `read:*`."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Identificador (`read:processes`, ...)."
+          }
+        }
+      },
       "SearchHit": {
         "type": "object",
         "required": [
@@ -10320,6 +11033,37 @@
             "items": {
               "$ref": "#/components/schemas/SearchHit"
             }
+          }
+        }
+      },
+      "StartHistorialInput": {
+        "type": "object",
+        "description": "Cuerpo opcional de `start-historial`.",
+        "properties": {
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Notas iniciales del historial."
+          }
+        },
+        "additionalProperties": false
+      },
+      "StartHistorialResult": {
+        "type": "object",
+        "description": "Resultado de iniciar un historial desde una actividad.",
+        "required": [
+          "todo",
+          "historialId"
+        ],
+        "properties": {
+          "historialId": {
+            "type": "string",
+            "description": "Id del historial creado (`GET /api/historial/{id}`)."
+          },
+          "todo": {
+            "$ref": "#/components/schemas/TodoView"
           }
         }
       },
@@ -10378,6 +11122,52 @@
           }
         },
         "additionalProperties": false
+      },
+      "Subordinate": {
+        "type": "object",
+        "description": "Usuario por debajo de quien consulta en el organigrama.",
+        "required": [
+          "userId",
+          "name",
+          "email",
+          "role"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Puesto (título del nodo del organigrama)."
+          },
+          "userId": {
+            "type": "string"
+          }
+        }
+      },
+      "SubordinateList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Subordinate"
+            },
+            "description": "Ordenados por nombre. Sin usuarios desactivados."
+          }
+        }
       },
       "SubscriptionCreated": {
         "type": "object",
@@ -10570,6 +11360,123 @@
           }
         }
       },
+      "TimelineEntry": {
+        "type": "object",
+        "description": "Entrada de la línea de tiempo.",
+        "required": [
+          "id",
+          "action",
+          "actorKind",
+          "createdAt"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actorKind": {
+            "$ref": "#/components/schemas/ActorKind"
+          },
+          "actorName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "after": {},
+          "before": {},
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TimelinePage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineEntry"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pasar como `cursor` para la página siguiente (más antigua). `null` si no hay más."
+          }
+        }
+      },
+      "TodoCounts": {
+        "type": "object",
+        "description": "Conteo de mis actividades (o las de mi equipo) por estado.",
+        "required": [
+          "pending",
+          "inProgress",
+          "completed",
+          "cancelled",
+          "overdue",
+          "total"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "completed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "inProgress": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "overdue": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pendientes o en curso con vencimiento pasado."
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TodoEventType": {
+        "type": "string",
+        "description": "Tipo de evento de la línea de tiempo de una actividad.",
+        "enum": [
+          "CREATED",
+          "STARTED",
+          "PAUSED",
+          "COMPLETED",
+          "REOPENED",
+          "CANCELLED"
+        ]
+      },
       "TodoEventView": {
         "type": "object",
         "required": [
@@ -10602,8 +11509,7 @@
             ]
           },
           "type": {
-            "type": "string",
-            "description": "CREATED | STARTED | PAUSED | COMPLETED | REOPENED | CANCELLED"
+            "$ref": "#/components/schemas/TodoEventType"
           }
         }
       },
@@ -10641,11 +11547,14 @@
             "format": "date-time"
           },
           "priority": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TodoPriority"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "processId": {
             "type": [
@@ -10733,11 +11642,14 @@
             "format": "date-time"
           },
           "priority": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TodoPriority"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "processId": {
             "type": [
@@ -10782,6 +11694,26 @@
         },
         "additionalProperties": false
       },
+      "TodoPriority": {
+        "type": "integer",
+        "format": "int32",
+        "description": "0 (normal), 1 (media), 2 (alta)",
+        "enum": [
+          0,
+          1,
+          2
+        ]
+      },
+      "TodoStatus": {
+        "type": "string",
+        "description": "Estado de una actividad.",
+        "enum": [
+          "PENDING",
+          "IN_PROGRESS",
+          "COMPLETED",
+          "CANCELLED"
+        ]
+      },
       "TodoView": {
         "type": "object",
         "description": "Actividad tal como la ve un usuario interno.",
@@ -10795,7 +11727,9 @@
           "visibleToClient",
           "tags",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "canEdit",
+          "canTransition"
         ],
         "properties": {
           "alarmAt": {
@@ -10811,6 +11745,14 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "canEdit": {
+            "type": "boolean",
+            "description": "Si quien consulta puede editarla o borrarla (solo el dueño)."
+          },
+          "canTransition": {
+            "type": "boolean",
+            "description": "Si puede cambiar su estado (`start`, `complete`, ...; solo el dueño)."
           },
           "clientId": {
             "type": [
@@ -10848,6 +11790,23 @@
             ],
             "format": "date-time"
           },
+          "historialId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Historial (ejecución del proceso) iniciado desde esta actividad, si quien consulta\npuede verlo."
+          },
+          "historialStatus": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HistorialStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -10865,9 +11824,7 @@
             "description": "Raíz de la serie si es una ocurrencia de una actividad recurrente."
           },
           "priority": {
-            "type": "integer",
-            "format": "int32",
-            "description": "0 (normal) a 2 (alta)"
+            "$ref": "#/components/schemas/TodoPriority"
           },
           "processId": {
             "type": [
@@ -10897,8 +11854,7 @@
             "format": "date-time"
           },
           "status": {
-            "type": "string",
-            "description": "PENDING | IN_PROGRESS | COMPLETED | CANCELLED"
+            "$ref": "#/components/schemas/TodoStatus"
           },
           "tags": {
             "type": "array",
@@ -11258,11 +12214,15 @@
             ]
           },
           "role": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Solo ADMIN."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRole",
+                "description": "Solo ADMIN."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -11325,6 +12285,16 @@
           }
         }
       },
+      "UserRole": {
+        "type": "string",
+        "description": "Rol de un usuario (ver `kimeku_authz::Role`).",
+        "enum": [
+          "ADMIN",
+          "EDITOR",
+          "VIEWER",
+          "CLIENT"
+        ]
+      },
       "UserView": {
         "type": "object",
         "description": "Usuario tal como lo expone la API (sin secretos).",
@@ -11379,8 +12349,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string",
-            "description": "`ADMIN` | `EDITOR` | `VIEWER` | `CLIENT`"
+            "$ref": "#/components/schemas/UserRole"
           }
         }
       },
@@ -11404,42 +12373,39 @@
         }
       },
       "VersionDetail": {
-        "type": "object",
-        "required": [
-          "version",
-          "current",
-          "data"
-        ],
-        "properties": {
-          "createdAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/VersionSummary"
           },
-          "current": {
-            "type": "boolean"
-          },
-          "data": {
-            "$ref": "#/components/schemas/ProcessSnapshot"
-          },
-          "editedBy": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "note": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version": {
-            "type": "integer",
-            "format": "int32"
+          {
+            "type": "object",
+            "required": [
+              "nodes",
+              "edges",
+              "triggers"
+            ],
+            "properties": {
+              "edges": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "nodes": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "triggers": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
           }
-        }
+        ]
       },
       "VersionDiff": {
         "type": "object",
@@ -11480,7 +12446,7 @@
           "items": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VersionSummary"
+              "$ref": "#/components/schemas/ProcessVersionSummary"
             },
             "description": "Versiones anteriores, de la más reciente a la más antigua."
           }
@@ -11490,11 +12456,17 @@
         "type": "object",
         "required": [
           "version",
-          "createdAt"
+          "name",
+          "createdAt",
+          "current"
         ],
         "properties": {
           "createdAt": {
             "type": "string"
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Es la versión vigente."
           },
           "editedBy": {
             "type": [
@@ -11502,11 +12474,8 @@
               "null"
             ]
           },
-          "editedByName": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "name": {
+            "type": "string"
           },
           "note": {
             "type": [

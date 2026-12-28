@@ -2,7 +2,6 @@ import * as React from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { CheckCircle2, Loader2, Play, Trash2, XCircle } from "lucide-react"
 import { type HistorialOp, type StepOp, useHistorial, useHistorialActions, useHistorialActivity } from "@/api/historial"
-import { useRole } from "@/api/lookups"
 import { ActivityTimeline } from "@/components/activity/activity-timeline"
 import { StepCard } from "@/components/historial/step-card"
 import { BackLink, ConfirmDialog, ErrorBlock, fmtDate, LoadingBlock, Section, StatusBadge } from "@/components/work/common"
@@ -14,7 +13,6 @@ const OPEN = new Set(["PENDING", "IN_PROGRESS"])
 export function HistorialPage() {
   const { id } = useParams({ from: "/_app/historial/$id" })
   const navigate = useNavigate()
-  const { canWrite, isAdmin, userId } = useRole()
   const h = useHistorial(id)
   const actions = useHistorialActions(id)
   const { timeline } = useHistorialActivity(id)
@@ -37,8 +35,8 @@ export function HistorialPage() {
     )
 
   const d = h.data
-  const isOwner = Boolean(userId && d.ownerId === userId)
-  const canAct = (isAdmin || (canWrite && isOwner)) && OPEN.has(d.status)
+  // Capacidades calculadas por el servidor con `can()` (dueño, su superior en el organigrama o ADMIN).
+  const canAct = d.canExecute && OPEN.has(d.status)
   const steps = d.steps.toSorted((a, b) => a.position - b.position)
 
   const runOp = (op: HistorialOp) => actions.run.mutate(op, { onSuccess: () => setConfirm(null) })
@@ -85,7 +83,7 @@ export function HistorialPage() {
             </Button>
           </div>
         )}
-        {isAdmin && (
+        {d.canDelete && (
           <Button size="icon-sm" variant="ghost" className="text-danger" onClick={() => setConfirm("delete")} aria-label="Eliminar ejecución">
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
@@ -103,7 +101,7 @@ export function HistorialPage() {
                 step={s}
                 index={i}
                 canAct={canAct}
-                canComment={canWrite}
+                canComment={d.canComment}
                 pendingOp={pendingStep?.id === s.id ? pendingStep.op : null}
                 onTransition={async (op, notes) => {
                   setPendingStep({ id: s.id, op })
