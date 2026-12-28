@@ -7277,7 +7277,6 @@
           "scopes",
           "userId",
           "userName",
-          "legacy",
           "createdAt"
         ],
         "properties": {
@@ -7298,10 +7297,6 @@
               "string",
               "null"
             ]
-          },
-          "legacy": {
-            "type": "boolean",
-            "description": "Clave de la v0 todavía sin migrar a SHA-256."
           },
           "name": {
             "type": "string"

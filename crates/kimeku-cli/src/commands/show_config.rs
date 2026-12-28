@@ -10,7 +10,6 @@ pub const SECRET_FIELDS: &[&str] = &[
     "db_password",
     "session_keys",
     "encryption_keys",
-    "legacy_encryption_key",
     "vapid_private_key",
     "github_client_secret",
     "gitlab_client_secret",

@@ -65,7 +65,6 @@ fn maybe_restart(restart: bool) -> anyhow::Result<()> {
 const KNOWN: &[(&str, &str)] = &[
     ("KIMEKU_SESSION_KEYS", "llavero de sesiones"),
     ("KIMEKU_ENCRYPTION_KEYS", "llavero de cifrado"),
-    ("KIMEKU_LEGACY_ENCRYPTION_KEY", "clave de cifrado de la v0"),
     ("KIMEKU_DB_PASSWORD", "contraseña de PostgreSQL"),
     ("KIMEKU_DATABASE_URL", "URL de PostgreSQL"),
     ("KIMEKU_VAPID_PUBLIC_KEY", "VAPID pública"),
@@ -291,21 +290,20 @@ async fn rotate(ctx: &Ctx, names: &[SecretName], force: bool) -> anyhow::Result<
     Ok(())
 }
 
-/// Recifra un valor si hace falta. `None` si ya usa la clave activa.
+/// Recifra un valor si hace falta. `None` si ya usa la clave activa (o está vacío).
+/// Un valor que no está en el formato `enc:v2:` es un error: nunca se guardan en claro.
 fn reencrypt_value(ring: &Keyring, value: &str) -> anyhow::Result<Option<String>> {
     if value.is_empty() {
         return Ok(None);
     }
-    if Keyring::is_encrypted(value) {
-        if !ring.needs_reencrypt(value) {
-            return Ok(None);
-        }
-        let plain = ring.decrypt(value)?;
-        Ok(Some(ring.encrypt(&plain)?))
-    } else {
-        // Valor en claro (datos antiguos): se cifra.
-        Ok(Some(ring.encrypt(value)?))
+    if !Keyring::is_encrypted(value) {
+        bail!("valor en un formato no reconocido (se esperaba enc:v2:...)");
     }
+    if !ring.needs_reencrypt(value) {
+        return Ok(None);
+    }
+    let plain = ring.decrypt(value)?;
+    Ok(Some(ring.encrypt(&plain)?))
 }
 
 async fn reencrypt(ctx: &Ctx) -> anyhow::Result<()> {
@@ -387,22 +385,15 @@ async fn reencrypt(ctx: &Ctx) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut file = SecretsFile::load(&path)?;
-    let mut removed_any = false;
     let mut removed_names = Vec::new();
     if let Some(raw) = file.get("KIMEKU_ENCRYPTION_KEYS") {
         let (only, removed) = secrets_file::keep_only_active(&raw)?;
         if !removed.is_empty() {
             file.set("KIMEKU_ENCRYPTION_KEYS", &only)?;
-            removed_any = true;
             removed_names.extend(removed);
         }
     }
-    if file.contains("KIMEKU_LEGACY_ENCRYPTION_KEY") && !env_set("KIMEKU_LEGACY_ENCRYPTION_KEY") {
-        file.remove("KIMEKU_LEGACY_ENCRYPTION_KEY");
-        removed_any = true;
-        removed_names.push("v1 (legado)".into());
-    }
-    if removed_any {
+    if !removed_names.is_empty() {
         if let Some(b) = secrets_file::backup(&path)? {
             ui::info(format!("copia de seguridad: {}", b.display()));
         }
@@ -432,8 +423,9 @@ mod tests {
         assert!(re.starts_with("enc:v2:e2:"));
         assert_eq!(&*ring.decrypt(&re).unwrap(), "tok");
         assert!(reencrypt_value(&ring, &re).unwrap().is_none());
-        let plain = reencrypt_value(&ring, "en-claro").unwrap().unwrap();
-        assert_eq!(&*ring.decrypt(&plain).unwrap(), "en-claro");
+        // Valores en claro o en el formato de la v0.1: error (no se tocan).
+        assert!(reencrypt_value(&ring, "en-claro").is_err());
+        assert!(reencrypt_value(&ring, "enc:v1:AAAA:BBBB").is_err());
         assert!(reencrypt_value(&ring, "").unwrap().is_none());
         // clave desconocida: error (no se pierde el dato)
         let k3 = EncryptionKey::new("e3", &EncryptionKey::generate_b64()).unwrap();

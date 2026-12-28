@@ -289,22 +289,20 @@ async fn login_rejects_bad_credentials_and_blocked_accounts() {
 }
 
 #[tokio::test]
-async fn legacy_bcrypt_password_is_rehashed() {
+async fn non_argon2_password_hash_is_rejected() {
     let ctx = ctx!();
     let email = unique_email("v0");
-    let hash = bcrypt::hash(PW, 4).unwrap();
-    let id = create_user(&ctx, "EDITOR", &email, Some(hash), None).await;
+    // Hash bcrypt de `PW` (formato de la v0.1): la 0.2 solo acepta Argon2id.
+    let hash = "$2a$04$AQXYKICUXmf5ziuvHMWNieR.xurYNKyasS5JOQ0d61oxmo/3SwHZS".to_string();
+    let id = create_user(&ctx, "EDITOR", &email, Some(hash.clone()), None).await;
     let r = login(&ctx, &email, PW).await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 401, "{}", r.body);
     let stored: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
         .bind(&id)
         .fetch_one(&ctx.state.pool)
         .await
         .unwrap();
-    assert!(stored.starts_with("$argon2id$"), "{stored}");
-    // Sigue funcionando con el hash nuevo.
-    assert_eq!(login(&ctx, &email, PW).await.status, 200);
-    assert_eq!(login(&ctx, &email, "incorrecta-123456").await.status, 401);
+    assert_eq!(stored, hash, "no se reescribe el hash");
 }
 
 #[tokio::test]

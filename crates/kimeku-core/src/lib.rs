@@ -3,7 +3,7 @@
 //! - [`config`]: configuración (kimeku.toml + secrets.env + variables KIMEKU_*).
 //! - [`db`]: pool de PostgreSQL, migraciones embebidas y validación de requisitos.
 //! - [`crypto`]: aleatoriedad, hashes, cifrado AES-256-GCM con llavero versionado.
-//! - [`password`]: Argon2id (nuevo) y verificación de bcrypt (legado v0).
+//! - [`password`]: hashes de contraseñas con Argon2id.
 //! - [`ids`]: identificadores (UUIDv7 como texto).
 //! - [`secrets_file`]: edición segura de `secrets.env` y rotación de llaveros.
 

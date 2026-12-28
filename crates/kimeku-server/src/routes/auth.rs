@@ -1,8 +1,7 @@
 //! Autenticación: login, logout, perfil, cambio de contraseña, registro e invitaciones.
 //!
-//! - Login con email y contraseña (Argon2id; los hashes bcrypt de la v0 se verifican y
-//!   se rehacen con Argon2id). Si el usuario no existe se verifica igualmente contra un
-//!   hash ficticio para igualar tiempos. Las cuentas desactivadas y de servicio no inician sesión.
+//! - Login con email y contraseña (Argon2id). Si el usuario no existe se verifica
+//!   igualmente contra un hash ficticio para igualar tiempos. Las cuentas desactivadas y de servicio no inician sesión.
 //! - Límite de intentos en memoria por `IP + email` y, aparte, por cuenta (ver
 //!   [`crate::auth::rate_limit`]; es **por instancia**). Responde 429 con `Retry-After`.
 //!   Detrás de un proxy inverso, declararlo en `trusted_proxies` (ver [`ClientIp`]).
@@ -24,7 +23,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use kimeku_authz::{Action, Principal, Resource, Role, can};
-use kimeku_core::password::{Verification, verify_password_async};
+use kimeku_core::password::verify_password_async;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -219,7 +218,7 @@ fn new_user_principal(
 }
 
 /// Verifica fuera del hilo async, limitado por el semáforo global (503 si está saturado).
-async fn verify_blocking(password: String, hash: String) -> AppResult<Verification> {
+async fn verify_blocking(password: String, hash: String) -> AppResult<bool> {
     Ok(verify_password_async(password, hash).await?)
 }
 
@@ -274,12 +273,10 @@ async fn login(
         .and_then(|r| r.1.clone())
         .unwrap_or_else(|| DUMMY_HASH.clone());
     let has_real_hash = row.as_ref().is_some_and(|r| r.1.is_some());
-    let verification = verify_blocking(req.password.clone(), stored).await?;
+    let valid = verify_blocking(req.password.clone(), stored).await?;
 
-    let user_id = match (&row, &verification) {
-        (Some((id, _, disabled, service)), Verification::Ok | Verification::OkNeedsRehash)
-            if has_real_hash && !disabled && !service =>
-        {
+    let user_id = match &row {
+        Some((id, _, disabled, service)) if valid && has_real_hash && !disabled && !service => {
             id.clone()
         }
         // El intento ya quedó contado al reservarlo en `check`.
@@ -287,18 +284,6 @@ async fn login(
     };
     rate_limit::LOGIN.record_success(&limiter_key);
     rate_limit::LOGIN_ACCOUNT.record_success(&email);
-
-    if verification == Verification::OkNeedsRehash {
-        // Hash de la v0 (bcrypt): se rehace con Argon2id.
-        let old = row.as_ref().and_then(|r| r.1.clone());
-        let new_hash = hash_password_blocking(req.password.clone()).await?;
-        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3")
-            .bind(&user_id)
-            .bind(&new_hash)
-            .bind(old)
-            .execute(&state.pool)
-            .await?;
-    }
 
     let Some(principal) = load_principal(&state.pool, &user_id, None, None).await? else {
         return Err(AppError::Unauthorized);
@@ -319,7 +304,6 @@ async fn login(
             after: Some(json!({
                 "method": "password",
                 "ip": ip.map(|i| i.to_string()),
-                "rehashed": verification == Verification::OkNeedsRehash,
             })),
             reason: None,
         },
@@ -457,8 +441,7 @@ async fn change_password(
     let Some(stored) = stored else {
         return Err(AppError::bad_request("la cuenta no tiene contraseña"));
     };
-    if verify_blocking(req.current_password.clone(), stored.clone()).await? == Verification::Invalid
-    {
+    if !verify_blocking(req.current_password.clone(), stored.clone()).await? {
         // Ya contado al reservar en `check`.
         return Err(AppError::bad_request("contraseña actual incorrecta"));
     }

@@ -4,10 +4,9 @@
 //! **Almacenamiento**: dentro de `data.headers` del nodo, cada valor no vacío se guarda
 //! cifrado con el llavero (`state.keyring`) como objeto `{"enc": "enc:v2:<kid>:..."}`, tanto en
 //! `flow_definitions` como en las instantáneas de `flow_versions` (que se copian de la
-//! definición). El motor descifra al ejecutar. Las definiciones antiguas con valores en texto
-//! plano siguen funcionando y se cifran al siguiente guardado o restauración.
+//! definición). El motor descifra al ejecutar.
 //!
-//! **Respuestas de la API**: todo valor no vacío (cifrado o plano antiguo) se sustituye por
+//! **Respuestas de la API**: todo valor no vacío se sustituye por
 //! [`REDACTED`] y el nodo lleva `secretHeaders` con los nombres de esas cabeceras. Nunca se
 //! devuelve el texto cifrado.
 //!
@@ -107,47 +106,6 @@ pub fn seal_from_client(
     Ok(())
 }
 
-/// Cifra los valores en texto plano que queden (definiciones o versiones antiguas al
-/// restaurarlas).
-pub fn seal_plain(keyring: &Keyring, g: &mut Graph) -> Result<(), AppError> {
-    for node in &mut g.nodes {
-        let NodeKind::HttpRequest(d) = &mut node.kind else {
-            continue;
-        };
-        for value in d.headers.values_mut() {
-            if let HeaderValue::Plain(v) = value
-                && !v.is_empty()
-            {
-                *value = encrypt(keyring, v)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Igual que [`seal_plain`] sobre el JSON guardado de los nodos (sin validar el grafo).
-pub fn seal_plain_json(keyring: &Keyring, nodes: &Value) -> Result<Value, AppError> {
-    let mut out = nodes.clone();
-    for n in out.as_array_mut().into_iter().flatten() {
-        if n.get("type").and_then(Value::as_str) != Some("http_request") {
-            continue;
-        }
-        if let Some(Value::Object(h)) = n.get_mut("data").and_then(|d| d.get_mut("headers")) {
-            for v in h.values_mut() {
-                if let Value::String(s) = v
-                    && !s.is_empty()
-                {
-                    let enc = keyring.encrypt(s).map_err(|e| {
-                        AppError::Internal(anyhow::anyhow!("cifrado de cabecera: {e}"))
-                    })?;
-                    *v = serde_json::json!({ "enc": enc });
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 fn no_stored(node: &str, name: &str) -> AppError {
     AppError::bad_request(format!(
         "nodo {node}: la cabecera {name} no tiene un valor guardado; escríbelo de nuevo"
@@ -173,7 +131,7 @@ pub fn reveal(keyring: &Keyring, v: &HeaderValue) -> Result<String, String> {
 }
 
 /// Oculta los valores de cabeceras de un arreglo de nodos (JSON guardado) para responder.
-/// Funciona con valores cifrados y con texto plano antiguo.
+/// Oculta cualquier valor no vacío, esté o no cifrado.
 pub fn redact_nodes(nodes: &Value) -> Value {
     let mut out = nodes.clone();
     if let Value::Array(list) = &mut out {

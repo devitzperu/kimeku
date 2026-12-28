@@ -4,7 +4,7 @@
 
 > Plan de trabajo: [`plan-migracion-rust.md`](./plan-migracion-rust.md) · README de la 0.2: [`README.md`](../README.md) · Seguridad: [`seguridad.md`](./seguridad.md)
 
-> **Estado (28-12-2026).** La versión en Rust es la **0.2.0** (no la 1.0), solo para Linux, distribuida como binario por npm y con PostgreSQL 18+ (recomendado 19). Ya están implementados el backend (`crates/`: procesos, bitácora, historial, todos, portal, búsqueda, flows con motor de ejecución, integración Git, archivos, `activity_log`), el CLI de administración y las migraciones SQL (`migrations/`), y se hizo una revisión de seguridad con sus correcciones. En curso: el frontend React (`web/`), `kimeku migrate-from-v0` y el paquete npm. Los riesgos de la sección 3 están corregidos en la 0.2 (ver [`seguridad.md`](./seguridad.md)). Este documento describe la v0.1.3 y no se actualiza.
+> **Estado (28-12-2026).** La versión en Rust es la **0.2.0** (no la 1.0), solo para Linux, distribuida como binario por npm y con PostgreSQL 18+ (recomendado 19). Ya están implementados el backend (`crates/`: procesos, bitácora, historial, todos, portal, búsqueda, flows con motor de ejecución, integración Git, archivos, `activity_log`), el CLI de administración y las migraciones SQL (`migrations/`), y se hizo una revisión de seguridad con sus correcciones. En curso: el frontend React (`web/`) y el paquete npm. **Sin migración desde la v0.1 (decisión del 28-12-2026):** la 0.2 empieza desde cero, no es compatible con la 0.1.x (sin `/api/v1`, bcrypt, API keys `dia_`, `enc:v1:` ni ids `cuid`) y `kimeku migrate-from-v0` se descartó; las notas de compatibilidad de este documento quedan solo como contexto histórico. Los riesgos de la sección 3 están corregidos en la 0.2 (ver [`seguridad.md`](./seguridad.md)). Este documento describe la v0.1.3 y no se actualiza.
 
 ## 1. Estado actual
 
@@ -59,6 +59,9 @@ Recomendado, con este alcance:
   - El service worker de la PWA y Web Push se mantienen igual; solo cambia quién sirve `sw.js` (el binario Rust).
 
 ### Compatibilidad y migración de datos
+
+> **Descartado (28-12-2026).** La 0.2 no migra datos ni mantiene compatibilidad con la 0.1.x; lo siguiente era la propuesta original.
+
 - IDs `cuid`: conservarlos (como `String` o con `cuid2`).
 - Contraseñas y API keys en bcrypt (coste 10): el crate `bcrypt` las verifica igual.
 - Formato cifrado `enc:v1:` (AES-256-GCM, IV de 12 bytes): replicarlo exacto con `aes-gcm` para leer los tokens OAuth existentes.
@@ -117,7 +120,7 @@ Problemas concretos:
 - Descarga con `Content-Disposition: attachment` para todo lo que no sea imagen rasterizada o PDF, y cabeceras `X-Content-Type-Options: nosniff` y `Content-Security-Policy: sandbox`. Los SVG se descargan, o se sanean antes de mostrarse.
 - Opcional: URLs firmadas de corta duración (HMAC con expiración) para incrustar imágenes sin exponer la sesión, y para poder pasar a almacenamiento S3/R2 más adelante.
 - Tarea programada que borra los `pending` de más de 24 h.
-- Migración: recorrer `Attachment.path`, crear una fila en `files` por cada archivo existente y asignar `uploaded_by` a partir del dueño del recurso padre.
+- ~~Migración: recorrer `Attachment.path`, crear una fila en `files` por cada archivo existente y asignar `uploaded_by` a partir del dueño del recurso padre.~~ (descartado: sin migración desde la v0.1).
 
 **d) Portal cliente con alcance forzado**
 - Toda consulta hecha por un CLIENT pasa por un repositorio que añade `client_id = $principal.client_id` obligatoriamente; no depende de que cada handler lo recuerde.

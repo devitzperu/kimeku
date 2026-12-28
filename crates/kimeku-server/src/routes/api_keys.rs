@@ -7,7 +7,7 @@
 //!   en texto se devuelve UNA sola vez.
 //! - `DELETE /api-keys/{id}`: revoca (dueño o ADMIN).
 //!
-//! Formato y verificación en [`crate::auth::api_key`] (SHA-256; claves bcrypt de la v0 compatibles).
+//! Formato y verificación en [`crate::auth::api_key`] (`kmk_...`, SHA-256).
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -44,8 +44,6 @@ pub struct ApiKeyView {
     pub scopes: Vec<String>,
     pub user_id: String,
     pub user_name: String,
-    /// Clave de la v0 todavía sin migrar a SHA-256.
-    pub legacy: bool,
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -53,8 +51,7 @@ pub struct ApiKeyView {
 }
 
 const VIEW_SQL: &str = concat!(
-    "SELECT k.id, k.name, k.prefix, k.scopes, k.user_id, u.name AS user_name,
-            (k.hash_algo = 'bcrypt') AS legacy, ",
+    "SELECT k.id, k.name, k.prefix, k.scopes, k.user_id, u.name AS user_name, ",
     rfc3339!("k.last_used_at"),
     " AS last_used_at, ",
     rfc3339!("k.expires_at"),
@@ -228,8 +225,8 @@ async fn create_key(
 
     let mut tx = state.pool.begin().await?;
     let id: String = sqlx::query_scalar(
-        "INSERT INTO api_keys (org_id, user_id, name, prefix, hash_algo, key_hash, scopes, created_by, expires_at)
-         VALUES ($1, $2, $3, $4, 'sha256', $5, $6, $2, $7::timestamptz)
+        "INSERT INTO api_keys (org_id, user_id, name, prefix, key_hash, scopes, created_by, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $2, $7::timestamptz)
          RETURNING id",
     )
     .bind(&p.org_id)

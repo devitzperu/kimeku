@@ -78,22 +78,6 @@ pub enum Command {
     /// Servicio systemd: instalar, desinstalar, estado, reiniciar
     #[command(subcommand)]
     Service(ServiceCommand),
-    /// Importa los datos de una instalación v0.1.x (Next.js + Prisma) en esta instalación
-    #[command(
-        name = "migrate-from-v0",
-        long_about = "Importa todos los datos de una base de Kimeku v0.1.x (Next.js + Prisma) en la base de la 0.2 configurada.\n\n\
-        - La base de la v0 (--from) solo se lee, en una transacción de solo lectura.\n\
-        - La importación es una sola transacción: si algo falla no queda nada a medias. --dry-run lo valida todo y lo deshace.\n\
-        - La base de la 0.2 debe estar recién creada: solo se admite la organización y los usuarios de `kimeku setup` \
-        (un usuario de la v0 con el mismo email se fusiona con la cuenta existente). Si no hay organización se crea una (--org-name).\n\
-        - Se conservan los ids, las contraseñas (bcrypt) y las API keys `dia_...`; el servidor las actualiza al primer uso.\n\
-        - Los secretos cifrados de la v0 (enc:v1) se copian tal cual: configura KIMEKU_LEGACY_ENCRYPTION_KEY y ejecuta `kimeku secrets reencrypt`.\n\
-        - Los adjuntos se copian desde --uploads-dir (el UPLOAD_DIR de la v0) con su tipo verificado; los que faltan o no se permiten se reportan.\n\
-        - Los flows se convierten a los nodos de la 0.2; los que no pasan la validación se importan inactivos.\n\n\
-        Haz antes un respaldo de la base de la 0.2 (kimeku db backup) y detén el servidor.",
-        after_help = "Ejemplos:\n  kimeku migrate-from-v0 --from postgresql://kimeku@localhost/kimeku_v0 --uploads-dir /srv/kimeku-v0/uploads --dry-run\n  kimeku migrate-from-v0 --from postgresql://kimeku@localhost/kimeku_v0 --uploads-dir /srv/kimeku-v0/uploads --yes"
-    )]
-    MigrateFromV0(MigrateFromV0Args),
     /// Muestra la configuración efectiva (secretos ocultos)
     Config,
     /// Genera el autocompletado para tu shell
@@ -161,25 +145,6 @@ pub struct SetupArgs {
     /// Crear otro administrador aunque ya exista uno
     #[arg(long)]
     pub add_admin: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct MigrateFromV0Args {
-    /// URL de PostgreSQL de la base de la v0.1.x (solo se lee)
-    #[arg(long, env = "KIMEKU_V0_DATABASE_URL", hide_env_values = true)]
-    pub from: String,
-    /// Directorio de archivos subidos de la v0 (su UPLOAD_DIR, por defecto ./uploads); sin él no se importan los adjuntos
-    #[arg(long)]
-    pub uploads_dir: Option<PathBuf>,
-    /// Valida y muestra lo que se importaría, sin guardar nada
-    #[arg(long)]
-    pub dry_run: bool,
-    /// No pedir confirmación
-    #[arg(long, short = 'y')]
-    pub yes: bool,
-    /// Nombre de la organización si la base de la 0.2 aún no tiene una
-    #[arg(long)]
-    pub org_name: Option<String>,
 }
 
 #[derive(Args, Debug)]

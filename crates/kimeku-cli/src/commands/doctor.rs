@@ -336,17 +336,6 @@ fn secret_checks(cfg: &Config) -> Vec<Check> {
             "kimeku secrets reencrypt (recifra y retira las claves viejas)",
         ));
     }
-    if cfg
-        .legacy_encryption_key
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-    {
-        v.push(ck_warn(
-            "legacy_encryption_key",
-            "clave de la v0 presente",
-            "kimeku secrets reencrypt (recifra los datos enc:v1 y la retira)",
-        ));
-    }
     let using_url = cfg
         .database_url
         .as_deref()
@@ -430,9 +419,6 @@ pub async fn count_needs_reencrypt(
     Ok(rows
         .iter()
         .flatten()
-        .filter(|v| {
-            !v.is_empty()
-                && (ring.needs_reencrypt(v) || !kimeku_core::crypto::Keyring::is_encrypted(v))
-        })
+        .filter(|v| ring.needs_reencrypt(v))
         .count())
 }

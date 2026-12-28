@@ -244,8 +244,8 @@ pub struct HttpRequestData {
     pub retries: Option<u8>,
 }
 
-/// Valor de una cabecera de `http_request`: texto plano (lo que envía el editor; también
-/// definiciones antiguas) o cifrado con el llavero (forma almacenada).
+/// Valor de una cabecera de `http_request`: texto plano (lo que envía el editor) o cifrado
+/// con el llavero (forma almacenada).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HeaderValue {

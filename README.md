@@ -4,7 +4,7 @@
 [![npm version](https://img.shields.io/npm/v/@devitzperu/kimeku.svg)](https://www.npmjs.com/package/@devitzperu/kimeku)
 [![license](https://img.shields.io/badge/license-Sustainable%20Use-blue.svg)](./LICENSE)
 
-> **Versión 0.2.0 en desarrollo.** La última versión publicada en npm es la 0.1.3 (ver la rama [`main`](https://github.com/devitzperu/kimeku/tree/main)).
+> **Versión 0.2.0 en desarrollo.** La 0.2.0 es un comienzo desde cero: **no es compatible con la 0.1.x** (la última publicada en npm es la 0.1.3, en la rama [`main`](https://github.com/devitzperu/kimeku/tree/main)) y no hay ruta de migración de datos. Ver [La 0.2 y la 0.1.x](#la-02-y-la-01x).
 
 **Las actividades de tu empresa, con su orden, su jerarquía y la historia de cada cambio.** Un producto de Devitz.
 
@@ -113,7 +113,6 @@ Secretos (`secrets.env` o entorno; los genera `kimeku setup`):
 | `KIMEKU_VAPID_PUBLIC_KEY`, `KIMEKU_VAPID_PRIVATE_KEY` | Notificaciones push (`kimeku vapid generate`) |
 | `KIMEKU_GITHUB_CLIENT_ID`, `KIMEKU_GITHUB_CLIENT_SECRET` | App OAuth de GitHub (vincular repositorios) |
 | `KIMEKU_GITLAB_CLIENT_ID`, `KIMEKU_GITLAB_CLIENT_SECRET` | App OAuth de GitLab |
-| `KIMEKU_LEGACY_ENCRYPTION_KEY` | Clave de la v0.1 (`INTEGRATIONS_ENCRYPTION_KEY`), solo para leer datos al migrar |
 
 **Detrás de un proxy inverso** (nginx, Caddy…): escucha en `127.0.0.1`, pon `public_url` con `https://` y declara el proxy en `trusted_proxies` (p. ej. `["127.0.0.1/32"]`). Sin eso, todas las peticiones comparten la IP del proxy y los límites de intentos por IP se aplican a todos a la vez.
 
@@ -167,7 +166,7 @@ kimeku secrets reencrypt --restart
 Resumen (detalle en [docs/seguridad.md](./docs/seguridad.md)):
 
 - Sesiones en base de datos con cookie `HttpOnly`/`SameSite=Lax` (`__Host-` con https) y token CSRF (`X-CSRF-Token`) en toda petición que modifica datos.
-- Contraseñas con Argon2id (los hashes bcrypt de la v0.1 se verifican). API keys guardadas solo como hash.
+- Contraseñas con Argon2id (único formato aceptado). API keys `kmk_...` guardadas solo como hash SHA-256.
 - Tokens OAuth, secretos de webhooks y cabeceras de nodos `http_request` cifrados con AES-256-GCM y un llavero rotable sin perder datos.
 - Archivos: tipo detectado por contenido, rutas generadas por el servidor, descarga autorizada por el recurso padre, SVG siempre como adjunto.
 - Nodos `http_request` con protección SSRF (sin redes privadas, loopback ni metadatos de la nube; sin redirecciones).
@@ -176,18 +175,18 @@ Resumen (detalle en [docs/seguridad.md](./docs/seguridad.md)):
 
 Para reportar una vulnerabilidad usa los avisos de seguridad (*Security advisories*) del repositorio en GitHub, no un issue público.
 
-## Actualizar desde la v0.1.x
+## La 0.2 y la 0.1.x
 
-La v0.2 reemplaza la app Next.js/Prisma por el binario en Rust, con un esquema SQL nuevo. La ruta de migración es `kimeku migrate-from-v0 --from <url-de-la-base-v0> [--uploads-dir <carpeta-uploads-v0>] [--dry-run]`: copia los datos de la base Prisma de la v0.1 al esquema nuevo, conserva los ids, permite que los usuarios sigan entrando con su contraseña (hashes bcrypt) y mantiene funcionando las API keys `dia_` existentes. Para leer los tokens cifrados de la v0.1 se usa `KIMEKU_LEGACY_ENCRYPTION_KEY` y luego `kimeku secrets reencrypt`.
+La 0.2.0 es un producto nuevo que empieza desde cero (backend en Rust, esquema SQL nuevo, frontend React nuevo) y **no es compatible con la 0.1.x**:
 
-La base de destino debe estar recién creada con `kimeku setup` (solo la organización y los usuarios del setup; si un email coincide, se fusiona con esa cuenta). Lee la base v0 en modo solo lectura y escribe todo en una única transacción; `--dry-run` muestra el informe sin guardar nada. Los flows con nodos que no se pueden traducir se importan desactivados, y las ejecuciones v0 pendientes quedan canceladas.
-
-Antes de migrar, respalda la base de la v0.1. Las rutas de la API cambian de `/api/v1/*` a `/api/*`: revisa tus integraciones con la nueva especificación OpenAPI.
+- No hay ruta de migración: los datos de una instalación 0.1.x no se importan. Instala la 0.2 en una base de datos nueva con `kimeku setup`.
+- Solo se aceptan los formatos de la 0.2: contraseñas Argon2id, API keys `kmk_...` y secretos cifrados `enc:v2:...`. Los hashes bcrypt, las API keys `dia_...` y el cifrado `enc:v1:` de la 0.1.x se rechazan.
+- La API vive bajo `/api/...` (por ejemplo `/api/processes`); **no existe `/api/v1`**. La especificación OpenAPI está en `/api/openapi.json`.
 
 ## Hoja de ruta
 
-- **0.2** (en desarrollo): backend en Rust, CLI de administración, trazabilidad completa, motor de flows, frontend React nuevo, migración desde la v0.1 y distribución por npm.
-- **1.0**: estabilización y paridad completa con la v0.1; imagen de contenedor.
+- **0.2** (en desarrollo): backend en Rust, CLI de administración, trazabilidad completa, motor de flows, frontend React nuevo y distribución por npm.
+- **1.0**: estabilización y paridad funcional con la v0.1 (sin migración de datos); imagen de contenedor.
 - **1.x**: agentes guía que acompañan a cada persona en las actividades y flujos que realiza.
 
 ## Pendiente

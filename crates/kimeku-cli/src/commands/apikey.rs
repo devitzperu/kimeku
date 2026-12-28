@@ -200,8 +200,8 @@ async fn create(
     let key = kimeku_server::auth::api_key::generate();
     let scope_strs: Vec<String> = scopes.iter().map(|s| s.as_str().to_string()).collect();
     let (id, expires_at): (String, Option<String>) = sqlx::query_as(
-        "INSERT INTO api_keys (org_id, user_id, name, prefix, hash_algo, key_hash, scopes, expires_at)
-         VALUES ($1, $2, $3, $4, 'sha256', $5, $6,
+        "INSERT INTO api_keys (org_id, user_id, name, prefix, key_hash, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6,
                  CASE WHEN $7::int IS NULL THEN NULL ELSE now() + make_interval(hours => $7::int) END)
          RETURNING id, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
     )
@@ -327,7 +327,7 @@ async fn list(ctx: &Ctx, user: Option<String>) -> anyhow::Result<()> {
 
 async fn revoke(ctx: &Ctx, prefix: &str) -> anyhow::Result<()> {
     let prefix = prefix.trim();
-    if !prefix.starts_with("kmk_") && !prefix.starts_with("dia_") {
+    if !prefix.starts_with("kmk_") {
         bail!("prefijo inválido: debe empezar con kmk_ (ver kimeku apikey list)");
     }
     let (_cfg, pool) = ctx.config_and_pool().await?;

@@ -176,7 +176,6 @@ fn help_works_for_every_command() {
         vec!["vapid", "generate", "-h"],
         vec!["service", "install", "-h"],
         vec!["help", "doctor"],
-        vec!["migrate-from-v0", "--help"],
     ] {
         let o = kimeku(dir.path(), &args, None, &[]);
         assert!(o.status.success(), "{args:?}: {}", text(&o));
@@ -336,15 +335,14 @@ async fn setup_yes_full_flow_is_idempotent() {
     let key = k["key"].as_str().unwrap();
     assert!(key.starts_with("kmk_") && key.len() == 4 + 8 + 1 + 128);
     let pool = inst.app_pool().await;
-    let (hash, algo, scopes, has_exp): (String, String, Vec<String>, bool) = sqlx::query_as(
-        "SELECT key_hash, hash_algo, scopes, expires_at > now() + interval '29 days' FROM api_keys WHERE prefix = $1",
+    let (hash, scopes, has_exp): (String, Vec<String>, bool) = sqlx::query_as(
+        "SELECT key_hash, scopes, expires_at > now() + interval '29 days' FROM api_keys WHERE prefix = $1",
     )
     .bind(k["prefix"].as_str().unwrap())
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(hash, kimeku_core::crypto::sha256_hex(key.as_bytes()));
-    assert_eq!(algo, "sha256");
     assert_eq!(scopes, vec!["read:processes", "write:bitacora"]);
     assert!(has_exp);
 
@@ -441,10 +439,10 @@ async fn setup_yes_full_flow_is_idempotent() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(
-        kimeku_core::password::verify_password("una-clave-larga-1", &hash),
-        kimeku_core::password::Verification::Ok
-    );
+    assert!(kimeku_core::password::verify_password(
+        "una-clave-larga-1",
+        &hash
+    ));
     // sesión activa que debe cerrarse al restablecer la contraseña
     let uid: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'ana@example.com'")
         .fetch_one(&pool)

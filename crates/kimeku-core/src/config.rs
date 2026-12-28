@@ -61,8 +61,6 @@ pub struct Config {
     pub session_keys: Option<String>,
     /// Llavero de cifrado: `kid:base64,kid:base64` (el primero cifra, todos descifran).
     pub encryption_keys: Option<String>,
-    /// Clave de la v0 (`INTEGRATIONS_ENCRYPTION_KEY`) para leer datos `enc:v1:` al migrar.
-    pub legacy_encryption_key: Option<String>,
 
     pub vapid_public_key: Option<String>,
     pub vapid_private_key: Option<String>,
@@ -117,7 +115,6 @@ impl Default for Config {
             session_ttl_hours: 24 * 14,
             session_keys: None,
             encryption_keys: None,
-            legacy_encryption_key: None,
             vapid_public_key: None,
             vapid_private_key: None,
             vapid_subject: None,
@@ -302,7 +299,7 @@ impl Config {
         }
     }
 
-    /// Llavero de cifrado a partir de `encryption_keys` (+ clave legada v0 si existe).
+    /// Llavero de cifrado a partir de `encryption_keys`.
     pub fn keyring(&self) -> Result<Keyring, ConfigError> {
         let raw = self
             .encryption_keys
@@ -318,13 +315,7 @@ impl Config {
             .into_iter()
             .map(|(kid, v)| EncryptionKey::new(&kid, &v))
             .collect::<Result<Vec<_>, _>>()?;
-        let legacy = self
-            .legacy_encryption_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|k| EncryptionKey::new("v1", k))
-            .transpose()?;
-        Ok(Keyring::new(keys).with_legacy_v1(legacy))
+        Ok(Keyring::new(keys))
     }
 
     /// Llavero de sesiones: `(kid, secreto)`; el primero es el activo.

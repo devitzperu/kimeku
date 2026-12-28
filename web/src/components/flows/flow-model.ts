@@ -231,33 +231,6 @@ export function toFlowJson(nodes: LooseNode[], edges: LooseEdge[]): FlowGraph {
   }
 }
 
-/** Lee un JSON guardado (posiblemente de la v0.1 o incompleto) y lo normaliza. */
-export function parseFlowJson(raw: unknown): FlowGraph {
-  const obj = (raw && typeof raw === "object" ? raw : {}) as { nodes?: unknown; edges?: unknown }
-  const nodes = Array.isArray(obj.nodes) ? obj.nodes : []
-  const edges = Array.isArray(obj.edges) ? obj.edges : []
-  const legacy: Record<string, FlowNodeType> = { http: "http_request", manual: "human_task", notification: "http_request" }
-  const goodNodes: LooseNode[] = nodes
-    .filter((n): n is LooseNode => !!n && typeof n === "object" && typeof (n as LooseNode).id === "string")
-    .map((n) => ({
-      id: n.id,
-      type: isFlowNodeType(n.type) ? n.type : (legacy[n.type ?? ""] ?? "note"),
-      position: {
-        x: toNumber((n.position as { x?: unknown } | undefined)?.x),
-        y: toNumber((n.position as { y?: unknown } | undefined)?.y),
-      },
-      data: n.data && typeof n.data === "object" ? n.data : {},
-    }))
-  const goodEdges = edges.filter(
-    (e): e is LooseEdge =>
-      !!e && typeof e === "object" && typeof (e as LooseEdge).source === "string" && typeof (e as LooseEdge).target === "string",
-  )
-  return toFlowJson(
-    goodNodes,
-    goodEdges.map((e, i) => ({ ...e, id: typeof e.id === "string" ? e.id : `e_${i}` })),
-  )
-}
-
 // ── Validación ─────────────────────────────────────────────────────────
 
 export type FlowIssue = { level: "error" | "warning"; message: string; nodeId?: string }

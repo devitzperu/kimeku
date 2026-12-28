@@ -1230,12 +1230,12 @@ async fn recurrence_dos_rules_and_out_of_range_dates_are_rejected() {
     );
 
     // Una regla maliciosa guardada antes del arreglo no bloquea: no hay siguiente ocurrencia.
-    let legacy = create(&ctx, &u, json!({"title": "Antigua"})).await;
-    let legacy = legacy["id"].as_str().unwrap().to_string();
+    let preexisting = create(&ctx, &u, json!({"title": "Antigua"})).await;
+    let preexisting = preexisting["id"].as_str().unwrap().to_string();
     sqlx::query(
         "UPDATE todos SET rrule = $2, due_at = '0001-01-01T00:00:00Z', alarm_at = '0001-01-01T00:00:00Z' WHERE id = $1",
     )
-    .bind(&legacy)
+    .bind(&preexisting)
     .bind(EVIL_RULE)
     .execute(&ctx.state.pool)
     .await
@@ -1244,7 +1244,7 @@ async fn recurrence_dos_rules_and_out_of_range_dates_are_rejected() {
     let (s, v) = ctx
         .request(
             "POST",
-            &format!("/api/todos/{legacy}/complete"),
+            &format!("/api/todos/{preexisting}/complete"),
             Some(&u),
             None,
         )

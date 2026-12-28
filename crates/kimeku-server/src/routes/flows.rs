@@ -532,7 +532,6 @@ async fn get_flow(
 #[allow(clippy::too_many_arguments)]
 async fn apply_new_version(
     tx: &mut sqlx::PgConnection,
-    keyring: &kimeku_core::crypto::Keyring,
     p: &Principal,
     flow: &FlowRow,
     name: &str,
@@ -542,7 +541,7 @@ async fn apply_new_version(
     extra: Value,
 ) -> AppResult<()> {
     let (summary, _) = change_summary(flow, g, name);
-    store::ensure_version_snapshot(&mut *tx, keyring, &flow.id).await?;
+    store::ensure_version_snapshot(&mut *tx, &flow.id).await?;
     sqlx::query(
         "UPDATE flow_definitions
             SET name = $2, nodes = $3, edges = $4, triggers = $5, version = version + 1,
@@ -608,7 +607,6 @@ async fn update_flow(
         if changed {
             apply_new_version(
                 &mut tx,
-                &state.keyring,
                 &p,
                 &flow,
                 &name,
@@ -899,14 +897,11 @@ async fn restore_version(
             return Err(AppError::bad_request("esa ya es la versión actual"));
         }
         let v = load_version(&mut tx, &flow, version).await?;
-        let mut g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
-        // Versiones anteriores al cifrado: sus valores en texto plano se cifran ahora.
-        secrets::seal_plain(&state.keyring, &mut g)?;
+        let g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
         let note = clean_note(body.note)?
             .unwrap_or_else(|| format!("Restaurada desde la versión {version}"));
         apply_new_version(
             &mut tx,
-            &state.keyring,
             &p,
             &flow,
             &v.summary.name,
@@ -1059,15 +1054,7 @@ async fn run_flow(
         } else {
             "manual"
         };
-        let exec_id = store::enqueue(
-            &mut tx,
-            &state.keyring,
-            &flow,
-            triggered_by,
-            Some(&p.user_id),
-            input,
-        )
-        .await?;
+        let exec_id = store::enqueue(&mut tx, &flow, triggered_by, Some(&p.user_id), input).await?;
         activity::record(
             &mut tx,
             &p,

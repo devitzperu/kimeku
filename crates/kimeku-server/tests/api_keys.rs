@@ -1,5 +1,6 @@
 //! Tests de integración: API keys (creación, listado, revocación, verificación y
-//! compatibilidad con las claves bcrypt de la v0). Requieren KIMEKU_TEST_DATABASE_URL.
+//! rechazo de formatos ajenos, como las claves `dia_` de la v0.1). Requieren
+//! KIMEKU_TEST_DATABASE_URL.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -79,16 +80,13 @@ async fn create_and_use_key() {
     assert_eq!(v["prefix"], &key[..12]);
     assert_eq!(v["scopes"], json!(["read:processes", "read:bitacora"]));
     assert_eq!(v["userId"], viewer.id.as_str());
-    assert_eq!(v["legacy"], false);
 
     // En la BD solo el SHA-256
-    let (stored, algo): (String, String) =
-        sqlx::query_as("SELECT key_hash, hash_algo FROM api_keys WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .unwrap();
-    assert_eq!(algo, "sha256");
+    let stored: String = sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .unwrap();
     assert_eq!(stored, kimeku_core::crypto::sha256_hex(key.as_bytes()));
     assert!(!stored.contains(&key[13..]));
 
@@ -481,42 +479,38 @@ async fn invalid_key_states_are_rejected() {
 }
 
 #[tokio::test]
-async fn legacy_v0_bcrypt_key_works_and_is_migrated() {
+async fn foreign_key_formats_are_rejected() {
     let ctx = ctx!();
     let editor = ctx.user("EDITOR", None).await;
-    // Formato de la v0: dia_<prefijo base64url (puede tener '_')>_<secreto>
-    let prefix = "dia_a_B-9x";
-    let plaintext = format!("{prefix}_QmFzZTY0dXJsU2VjcmV0VmFsdWVfMTIzNDU2");
-    let hash = bcrypt::hash(&plaintext, 4).unwrap();
-    let id: String = sqlx::query_scalar(
-        "INSERT INTO api_keys (org_id, user_id, name, prefix, hash_algo, key_hash, scopes)
-         VALUES ($1, $2, 'v0', $3, 'bcrypt', $4, '{read:processes,write:bitacora}') RETURNING id",
+    // Una fila con una clave de la v0.1 (`dia_...`, hash SHA-256 válido) no autentica:
+    // solo se acepta el formato `kmk_<8 hex>_<128 hex>`.
+    let legacy = "dia_a_B-9x_QmFzZTY0dXJsU2VjcmV0VmFsdWVfMTIzNDU2";
+    sqlx::query(
+        "INSERT INTO api_keys (org_id, user_id, name, prefix, key_hash, scopes)
+         VALUES ($1, $2, 'v0', 'dia_a_B-9x', $3, '{read:processes}')",
     )
     .bind(&ctx.org_id)
     .bind(&editor.id)
-    .bind(prefix)
-    .bind(&hash)
-    .fetch_one(&ctx.state.pool)
+    .bind(kimeku_core::crypto::sha256_hex(legacy.as_bytes()))
+    .execute(&ctx.state.pool)
     .await
     .unwrap();
-
-    let (s, v) = with_key(&ctx, "GET", "/api/auth/me", &plaintext, None).await;
-    assert_eq!(s, 200, "{v}");
-    assert_eq!(v["scopes"], json!(["read:processes", "write:bitacora"]));
-    let (algo, stored): (String, String) =
-        sqlx::query_as("SELECT hash_algo, key_hash FROM api_keys WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .unwrap();
-    assert_eq!(algo, "sha256");
-    assert_eq!(
-        stored,
-        kimeku_core::crypto::sha256_hex(plaintext.as_bytes())
-    );
-    // Sigue funcionando tras la migración; una variante incorrecta no.
-    assert_eq!(me_status(&ctx, &plaintext).await, 200);
-    assert_eq!(me_status(&ctx, &format!("{plaintext}x")).await, 401);
-    assert_eq!(me_status(&ctx, "dia_a_B-9x_otro-secreto").await, 401);
+    assert_eq!(me_status(&ctx, legacy).await, 401);
     assert_eq!(me_status(&ctx, "dia_noexiste_abc").await, 401);
+    // Tampoco por Authorization: Bearer (no se reconoce como API key ni como sesión).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/auth/me")
+        .header(header::AUTHORIZATION, format!("Bearer {legacy}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(ctx.raw(req).await.status(), 401);
+
+    // Una clave válida con un carácter de más o truncada tampoco.
+    let (s, v) = create_key(&ctx, &editor, &["read:processes"]).await;
+    assert_eq!(s, 201, "{v}");
+    let key = v["key"].as_str().unwrap();
+    assert_eq!(me_status(&ctx, key).await, 200);
+    assert_eq!(me_status(&ctx, &format!("{key}0")).await, 401);
+    assert_eq!(me_status(&ctx, &key[..key.len() - 1]).await, 401);
 }

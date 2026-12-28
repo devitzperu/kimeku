@@ -1,7 +1,7 @@
 -- Kimeku 0.2 — esquema inicial (Rust).
 -- Requiere PostgreSQL >= 18 (usa uuidv7() nativo). Recomendado: 19.
 -- Convenciones:
---   * ids TEXT: uuidv7() para filas nuevas; se conservan los cuid de la v0 al migrar.
+--   * ids TEXT: uuidv7() (kimeku_core::ids::new_id genera el mismo formato).
 --   * timestamps timestamptz.
 --   * "enums" como TEXT + CHECK (más simple con sqlx en runtime y con migraciones).
 --   * Toda tabla de negocio lleva org_id (single-tenant hoy, multi-tenant posible).
@@ -127,14 +127,13 @@ CREATE TABLE oauth_accounts (
 );
 CREATE INDEX oauth_accounts_user_idx ON oauth_accounts(user_id);
 
--- API keys: kmk_live_<prefix>_<secret>. Se guarda SHA-256 (v2) o bcrypt (legado v0).
+-- API keys: kmk_<8 hex>_<128 hex>. Solo se guarda el SHA-256 de la clave completa.
 CREATE TABLE api_keys (
   id            TEXT PRIMARY KEY DEFAULT uuidv7()::text,
   org_id        TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name          TEXT NOT NULL,
   prefix        TEXT NOT NULL UNIQUE,
-  hash_algo     TEXT NOT NULL DEFAULT 'sha256' CHECK (hash_algo IN ('sha256','bcrypt')),
   key_hash      TEXT NOT NULL,
   scopes        TEXT[] NOT NULL DEFAULT '{}',
   created_by    TEXT REFERENCES users(id) ON DELETE SET NULL,

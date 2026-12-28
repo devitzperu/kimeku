@@ -318,19 +318,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
-name = "bcrypt"
-version = "0.19.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0cd0bd35a28836d528d2b58ad499bc3c5641d59379421b1be9eeb0c2f2b912a"
-dependencies = [
- "base64 0.23.1",
- "blowfish",
- "getrandom 0.4.4",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,16 +351,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "blowfish"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
-dependencies = [
- "byteorder",
- "cipher",
 ]
 
 [[package]]
@@ -1679,9 +1656,7 @@ name = "kimeku-cli"
 version = "0.2.0-dev"
 dependencies = [
  "anyhow",
- "axum",
  "base64 0.23.1",
- "bcrypt",
  "clap",
  "clap_complete",
  "dialoguer",
@@ -1700,7 +1675,6 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
- "tower",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1714,7 +1688,6 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.23.1",
- "bcrypt",
  "figment",
  "hex",
  "hmac",
@@ -1743,7 +1716,6 @@ dependencies = [
  "axum",
  "axum-extra",
  "base64 0.23.1",
- "bcrypt",
  "chrono",
  "cookie",
  "futures",

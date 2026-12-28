@@ -39,7 +39,6 @@ utoipa-axum = "0.3.0"
 
 # Seguridad
 argon2 = "0.6.0"
-bcrypt = "0.19.3"
 aes-gcm = "0.11.1"
 sha2 = "0.11.3"
 hmac = "0.13.0"

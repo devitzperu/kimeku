@@ -31,7 +31,6 @@ hmac.workspace = true
 subtle.workspace = true
 rand.workspace = true
 base64.workspace = true
-bcrypt.workspace = true
 cookie.workspace = true
 hex.workspace = true
 zeroize.workspace = true

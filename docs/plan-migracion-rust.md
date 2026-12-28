@@ -75,11 +75,11 @@ Decisiones que conviene cerrar **antes de escribir código**, con mi recomendaci
 | T5 | Búsqueda | Tantivy embebido / `pg_trgm` / Postgres FTS | Postgres FTS + `pg_trgm` (cero estado en memoria, escala a varias instancias). Tantivy solo si falta calidad |
 | T6 | Cola y tareas (alarmas, flows, limpieza) | `apalis` sobre Postgres / cola propia con `SKIP LOCKED` | `apalis` con backend Postgres; si se queda corto, cola propia. *Estado: se implementó una cola propia con `SKIP LOCKED` y advisory locks* |
 | T7 | Tiempo real (portal) | SSE + `LISTEN/NOTIFY` / WebSockets | SSE + `LISTEN/NOTIFY` (igual que hoy para el front, pero multi-instancia) |
-| T8 | Hash de contraseñas | Seguir con bcrypt / Argon2id | Argon2id para hashes nuevos; verificar bcrypt de la v0 y rehacer el hash al iniciar sesión |
-| T9 | Hash de API keys | bcrypt (hoy) / SHA-256 | SHA-256: el token tiene alta entropía; bcrypt es lento sin aportar nada |
+| T8 | Hash de contraseñas | Seguir con bcrypt / Argon2id | ✅ **Decidido**: solo Argon2id. Sin verificación de bcrypt: la 0.2 no importa usuarios de la v0.1 (ver T12) |
+| T9 | Hash de API keys | bcrypt (hoy) / SHA-256 | ✅ **Decidido**: SHA-256 (el token tiene alta entropía; bcrypt es lento sin aportar nada). Solo claves `kmk_`; las `dia_` de la v0.1 se rechazan |
 | T10 | Configuración | Solo `.env` / `kimeku.toml` + secretos aparte | `kimeku.toml` (no secreto) + `.env`/`secrets.env` con permisos `0600`; variables de entorno siempre ganan |
-| T11 | Compatibilidad de la API `/api/v1` | Mantener / romper y publicar `/api/v2` | Mantener `/api/v1` (mismas rutas y formas) y añadir lo nuevo; las integraciones existentes siguen funcionando. *Estado: la 0.2 expone sus rutas bajo `/api/*` y no tiene capa `/api/v1`: **pendiente de decidir*** |
-| T12 | Migración de datos desde v0.x | En la misma BD / exportar e importar | En la misma BD: la primera migración SQL parte del schema Prisma y lo transforma. `kimeku migrate-from-v0` con respaldo previo obligatorio |
+| T11 | Compatibilidad de la API `/api/v1` | Mantener / romper y publicar `/api/v2` | ✅ **Decidido (28-12-2026): sin compatibilidad**. La 0.2 expone sus rutas bajo `/api/*` y no hay capa `/api/v1`; nadie usaba la 0.1.x, así que no hay integraciones que conservar |
+| T12 | Migración de datos desde v0.x | En la misma BD / exportar e importar | ✅ **Decidido (28-12-2026, por el responsable del producto): no hay migración**. La 0.2 empieza desde cero; `kimeku migrate-from-v0` se **descartó** y se eliminó junto con todo el código de compatibilidad (bcrypt, API keys `dia_`, cifrado `enc:v1:`, ids `cuid`) |
 | T13 | PostgreSQL mínimo | 14 (hoy) / 15 / 16 / 18 | ✅ **Decidido**: mínimo 18 (el esquema usa `uuidv7()` nativo), recomendado 19; extensiones `citext`, `pg_trgm`, `unaccent` en su última versión |
 | T14 | Idiomas de la interfaz | Solo español / es + en | Preparar i18n desde el inicio (las cadenas hoy están en español dentro del código) |
 
@@ -115,7 +115,7 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 | Configuración | `figment` | 0.11.0 |
 | Errores | `thiserror` · `anyhow` | 2.0.24 · 1.0.105 |
 | Logs y trazas | `tracing` · `tracing-subscriber` | 0.1.45 · 0.3.24 |
-| Contraseñas | `argon2` (+ `bcrypt` para verificar hashes de la v0) | 0.6.0 |
+| Contraseñas | `argon2` | 0.6.0 |
 | Cifrado de tokens | `aes-gcm` | 0.11.1 |
 | HMAC / hash | `hmac` · `sha2` · `base64` · `rand` | 0.13.0 · 0.11.3 · 0.23.1 · 0.10.5 |
 | Cookies | `cookie` | 0.18.4 |
@@ -126,7 +126,7 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 | Web Push | `web-push` | 0.11.0 ⚠️ |
 | Correo (invitaciones, recuperar contraseña) | `lettre` | 0.11.27 |
 | Fechas | `jiff` (o `time` 0.3.55) | 1.1.1 |
-| IDs | `uuid` (v7 para filas nuevas; se conservan los `cuid` existentes como texto) | 1.30.0 |
+| IDs | `uuid` (v7, como texto) | 1.30.0 |
 | Tipo real de archivo | `infer` | 0.22.0 |
 | Almacenamiento | `object_store` | 0.14.3 |
 | Frontend embebido | `rust-embed` | 8.14.0 |
@@ -164,7 +164,7 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 ---
 
 ## 3. README
-✅ El [`README.md`](../README.md) raíz de esta rama ya describe la 0.2.0 (con un aviso de que la última versión publicada en npm es la 0.1.3, en `main`). Abre con por qué existe Kimeku, e incluye requisitos, inicio rápido, configuración, referencia del CLI, seguridad ([`seguridad.md`](./seguridad.md)), actualización desde la v0.1 y hoja de ruta. Se quitaron las referencias a Next.js, Prisma y pnpm.
+✅ El [`README.md`](../README.md) raíz de esta rama ya describe la 0.2.0 (con un aviso de que la última versión publicada en npm es la 0.1.3, en `main`). Abre con por qué existe Kimeku, e incluye requisitos, inicio rápido, configuración, referencia del CLI, seguridad ([`seguridad.md`](./seguridad.md)), la relación con la v0.1 (comienzo desde cero, sin compatibilidad ni migración) y hoja de ruta. Se quitaron las referencias a Next.js, Prisma y pnpm.
 
 ---
 
@@ -173,7 +173,7 @@ Toolchain: **Rust 1.101.0** estable (22-12-2026), edición 2024. Fijar en `rust-
 Sí, es posible y es una de las grandes ventajas del binario único: el mismo ejecutable que sirve la app trae las herramientas de administración. Propuesta de comandos:
 
 > **Estado (28-12-2026).** Implementados: `setup`, `init`, `doctor`, `start`, `config`, `completions`, `db create|check|migrate|status|backup|restore`, `secrets generate|list|rotate|reencrypt`, `apikey create|list|revoke`, `user create|reset-password|set-role|list`, `vapid generate` y `service install|uninstall|status|restart` (solo systemd). La referencia exacta está en el README y en `kimeku <comando> --help`.
-> En desarrollo: `migrate-from-v0`. No implementados (por ahora): `db local`, `webhooks rotate`, `upgrade` (se actualiza con npm), `files gc` y `search reindex` (la limpieza de archivos es una tarea programada y la búsqueda usa índices de PostgreSQL, sin reindexar). `config show` quedó como `kimeku config`.
+> Descartado (28-12-2026): `migrate-from-v0` (la 0.2 no migra datos de la v0.1). No implementados (por ahora): `db local`, `webhooks rotate`, `upgrade` (se actualiza con npm), `files gc` y `search reindex` (la limpieza de archivos es una tarea programada y la búsqueda usa índices de PostgreSQL, sin reindexar). `config show` quedó como `kimeku config`.
 
 ### 4.1 Puesta en marcha
 | Comando | Qué hace |
@@ -190,7 +190,7 @@ Sí, es posible y es una de las grandes ventajas del binario único: el mismo ej
 | `kimeku db migrate` / `db status` | Aplica o lista migraciones (embebidas en el binario) |
 | `kimeku db backup` / `db restore <archivo>` | Respaldo y restauración (usa `pg_dump`/`pg_restore` si están instalados; avisa si no) |
 | `kimeku db local` | Para probar sin instalar nada: descarga y arranca un Postgres embebido en `./.kimeku/pg`. Solo desarrollo y demos, nunca producción |
-| `kimeku migrate-from-v0` | Respaldo automático + conversión del schema Prisma de la 0.x al de la v1 + recifrado de tokens |
+| ~~`kimeku migrate-from-v0`~~ | **Descartado** (28-12-2026): la 0.2 empieza desde cero, sin migración de datos (ver T12) |
 
 ### 4.3 Secretos (`kimeku secrets`)
 | Comando | Qué hace |
@@ -245,7 +245,7 @@ Cada fase termina con un criterio de salida verificable. No incluyo fechas: depe
 | 0 — Decisiones | ✅ Decisiones de producto y distribución tomadas (sección 1). No se publicó un parche v0.1.4 ni hay suite de contrato contra la v0: los riesgos de la v0.1.3 se corrigen en la 0.2 |
 | 1 — Esqueleto | ✅ Workspace Cargo (`kimeku-core`, `kimeku-authz`, `kimeku-server`, `kimeku-cli`), migraciones SQL, configuración, `/api/healthz` y `/api/readyz`, CLI completo (ver sección 4) |
 | 2 — Identidad y permisos | ✅ Usuarios, sesiones con CSRF, invitaciones, API keys con scopes, `kimeku-authz` con tests de matriz. OAuth de GitHub/GitLab solo para vincular repositorios (sin login OAuth en la 0.2) |
-| 3 — Paridad funcional | ✅ Backend: procesos (versiones, diff, restauración, mover/reordenar), bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes, tags, portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git, archivos y `activity_log`. 🔄 Frontend React en curso. 🔄 `kimeku migrate-from-v0` en desarrollo |
+| 3 — Paridad funcional | ✅ Backend: procesos (versiones, diff, restauración, mover/reordenar), bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes, tags, portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git, archivos y `activity_log`. 🔄 Frontend React en curso. ❌ `kimeku migrate-from-v0` descartado (T12) |
 | 4 — Motor de flows | ✅ Versiones de flows, motor con cola en PostgreSQL (`SKIP LOCKED`), nodos `human_task`, `http_request` con protección SSRF, webhook seguro |
 | Revisión de seguridad | ✅ Hecha el 28-12-2026 y corregida (ver [`seguridad.md`](./seguridad.md)) |
 | 5 — Publicación | 🔄 Paquete npm con el binario nativo en desarrollo; README actualizado; imagen de contenedor pendiente |
@@ -255,7 +255,7 @@ Plan original de cada fase:
 **Fase 0 — Decisiones y red de seguridad (sobre la v0)**
 - Cerrar las decisiones de la sección 1 (por lo menos D3–D5, T1–T4, T11–T12, O1, O3).
 - Parche **v0.1.4** con los dos riesgos explotables hoy: SVG servido en línea y adjuntos con ruta libre (además de `requireRole` en `addStepComment`/`attachToStep`).
-- Tests de contrato de `/api/v1` contra la v0, usando la spec OpenAPI.
+- ~~Tests de contrato de `/api/v1` contra la v0~~ (descartado: sin compatibilidad, T11).
 - Salida: decisiones escritas en este documento; v0.1.4 publicada; suite de contrato pasando en la v0.
 
 **Fase 1 — Esqueleto**
@@ -266,20 +266,20 @@ Plan original de cada fase:
 
 **Fase 2 — Identidad y permisos**
 - Usuarios, sesiones, OAuth GitHub/GitLab, invitaciones, API keys, módulo `authz` con su matriz de tests, tabla `files`.
-- Salida: matriz de permisos 100 % cubierta por tests; login con usuarios de la v0 (hashes bcrypt) funcionando.
+- Salida: matriz de permisos 100 % cubierta por tests. ~~Login con usuarios de la v0 (hashes bcrypt)~~: descartado (T12).
 
 **Fase 3 — Paridad funcional**
 - Procesos y versiones, bitácora, historial, todos con RRULE y alarmas, áreas, organigrama, clientes y portal (SSE + `LISTEN/NOTIFY`), búsqueda, integración Git.
 - Trazabilidad: `activity_log`, `flow_versions`, registro de cambios de jerarquía y orden, diff y restauración de versiones.
-- Salida: la suite de contrato de la fase 0 pasa contra la v1; `kimeku migrate-from-v0` probado con una copia real de datos; cualquier cambio a un proceso o flow (contenido, jerarquía u orden) aparece en su línea de tiempo con autor y fecha.
+- Salida: la suite de contrato de la fase 0 pasa contra la v1; ~~`kimeku migrate-from-v0` probado con una copia real de datos~~ (descartado, T12); cualquier cambio a un proceso o flow (contenido, jerarquía u orden) aparece en su línea de tiempo con autor y fecha.
 
 **Fase 4 — Motor de flows y novedades**
 - Ejecución de flows con la cola, nodos humanos (`WAITING_INPUT`), reintentos; funciones nuevas priorizadas en D6.
 - Salida: un flow disparado por webhook se ejecuta de punta a punta con sus registros por nodo.
 
 **Fase 5 — Publicación**
-- Binario firmado distribuido por npm, README final, política de seguridad, guía de migración desde 0.x. Imagen de contenedor más adelante.
-- Salida: **v0.2.0** publicada; instalación limpia y migración desde 0.1.x probadas en Linux (Ubuntu).
+- Binario firmado distribuido por npm, README final, política de seguridad. ~~Guía de migración desde 0.x~~ (descartada, T12). Imagen de contenedor más adelante.
+- Salida: **v0.2.0** publicada; instalación limpia probada en Linux (Ubuntu); sin migración desde 0.1.x (T12).
 
 **Después de la 0.2:** estabilización hasta la 1.0.
 

@@ -2,6 +2,7 @@
 
 Guía de convenciones para quien trabaje en la nueva versión (personas y agentes).
 La v0.1.x (Next.js) sigue en `src/`, `prisma/` y `bin/` hasta alcanzar paridad; **no se modifica**.
+La 0.2 empieza desde cero: **no es compatible con la 0.1.x ni migra sus datos** (decisión del 28-12-2026). No añadir código de compatibilidad (formatos `bcrypt`, `dia_`, `enc:v1:`, ids `cuid`, rutas `/api/v1`): el código de la v0.1 es solo referencia de funcionalidad.
 
 ## Estructura
 
@@ -37,8 +38,8 @@ web/                       frontend React + Vite (Bun); `web/dist` se embebe en 
 11. **Transacciones**: cerrar cada transacción explícitamente con `finish_tx(tx, resultado)` (`domain::flows::store::finish_tx`): commit si es `Ok`, rollback si es `Err`. Obligatorio en las que toman `FOR UPDATE`; no depender de soltar la `Transaction`. Autorizar **antes** de bloquear filas.
 
 ## Migraciones
-- Archivos `migrations/<AAAAMMDDHHMMSS>_<nombre>.sql`; nunca editar una migración ya publicada, crear una nueva.
-- El `.gitignore` de la v0 ignora `*.sql`; `migrations/*.sql` tiene una excepción explícita. Comprueba con `git status` que la migración nueva queda versionada.
+- Archivos `migrations/<AAAAMMDDHHMMSS>_<nombre>.sql`; nunca editar una migración ya publicada, crear una nueva. Excepción: hasta publicar la 0.2.0 no hay instalaciones, así que las migraciones aún se pueden editar (p. ej. la inicial); tras editarlas, recrea tu base de desarrollo.
+- El `.gitignore` de la v0.1 ignora `*.sql`; `migrations/*.sql` tiene una excepción explícita. Comprueba con `git status` que la migración nueva queda versionada.
 - `sqlx::migrate!` las incrusta al compilar `kimeku-core`; su `build.rs` (`cargo:rerun-if-changed=../../migrations`) fuerza la recompilación cuando cambian.
 - Se aplican con `kimeku db migrate` o `kimeku start --migrate`; `kimeku db status` las lista.
 

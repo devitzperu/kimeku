@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { defaultData, fromServerGraph, NODE_TYPES, parseFlowJson, REDACTED, toFlowJson, toServerGraph, validateFlow, type FlowGraph, type HeaderRow } from "./flow-model"
+import { defaultData, fromServerGraph, NODE_TYPES, REDACTED, toFlowJson, toServerGraph, validateFlow, type FlowGraph, type HeaderRow } from "./flow-model"
 
 describe("flow-model", () => {
   it("toFlowJson quita los campos internos de xyflow y redondea posiciones", () => {
@@ -22,22 +22,6 @@ describe("flow-model", () => {
     })
     // El resultado es JSON puro (se guarda tal cual en la API).
     expect(JSON.parse(JSON.stringify(json))).toEqual(json)
-  })
-
-  it("parseFlowJson normaliza datos de la v0.1 (tipos antiguos, ids de aristas faltantes)", () => {
-    const g = parseFlowJson({
-      nodes: [
-        { id: "a", type: "http", position: { x: "5", y: null }, data: { label: "API" } },
-        { id: "b", type: "manual", position: { x: 1, y: 2 } },
-        { id: "c", type: "desconocido", position: { x: 0, y: 0 } },
-        { sin: "id" },
-      ],
-      edges: [{ source: "a", target: "b" }],
-    })
-    expect(g.nodes.map((n) => n.type)).toEqual(["http_request", "human_task", "note"])
-    expect(g.nodes[0]?.position).toEqual({ x: 5, y: 0 })
-    expect(g.edges).toEqual([{ id: "e_0", source: "a", target: "b" }])
-    expect(parseFlowJson(null)).toEqual({ nodes: [], edges: [] })
   })
 
   it("cada tipo de nodo tiene datos por defecto", () => {

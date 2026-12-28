@@ -4,7 +4,6 @@ pub mod apikey;
 pub mod db;
 pub mod doctor;
 pub mod init;
-pub mod migrate_v0;
 pub mod openapi;
 pub mod pg;
 pub mod secrets;
@@ -166,7 +165,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::User(c) => user::run(&ctx, c).await,
         Command::Vapid(c) => vapid::run(&ctx, c),
         Command::Service(c) => service::run(&ctx, c),
-        Command::MigrateFromV0(args) => migrate_v0::run(&ctx, args).await,
         Command::Config => show_config::run(&ctx),
         Command::Completions { shell } => {
             let mut cmd = <Cli as clap::CommandFactory>::command();

@@ -10,7 +10,7 @@
 //! - Límites en memoria (por instancia): 300 peticiones/min por IP de la conexión (antes de
 //!   consultar la BD) y, por flow, 60 disparos válidos/min y 60 intentos fallidos/min. Con
 //!   el mapa lleno se descartan las ventanas caducadas y luego la más antigua.
-//! - Un id con forma no válida (ni UUID ni cuid) responde 404 sin consultar la BD.
+//! - Un id que no es un UUID responde 404 sin consultar la BD.
 
 use std::net::IpAddr;
 use std::sync::OnceLock;
@@ -27,7 +27,7 @@ use utoipa_axum::routes;
 use super::flows::{ExecutionCreated, MAX_INPUT_BYTES};
 use crate::activity::{self, Entry};
 use crate::auth::ClientIp;
-use crate::domain::flows::limiter::{WindowLimiter, looks_like_id};
+use crate::domain::flows::limiter::{WindowLimiter, looks_like_uuid};
 use crate::domain::flows::store::{self, Lock, finish_tx};
 use crate::{AppError, AppResult, AppState};
 
@@ -128,7 +128,7 @@ async fn trigger_flow(
     if !ip_ok(ip) {
         return Err(AppError::TooManyRequests);
     }
-    if !looks_like_id(&id) {
+    if !looks_like_uuid(&id) {
         return Err(AppError::NotFound);
     }
     let provided = headers
@@ -191,8 +191,7 @@ async fn trigger_flow(
         if !still_ok {
             return Err(AppError::NotFound);
         }
-        let exec_id =
-            store::enqueue(&mut tx, &state.keyring, &flow, "webhook", None, input).await?;
+        let exec_id = store::enqueue(&mut tx, &flow, "webhook", None, input).await?;
         activity::record_system(
             &mut tx,
             &org_id,

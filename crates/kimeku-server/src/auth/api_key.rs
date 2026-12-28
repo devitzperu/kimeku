@@ -4,8 +4,7 @@
 //! En la BD: `prefix = "kmk_<8 hex>"` y `key_hash = sha256_hex(clave completa)`.
 //! Un token de alta entropía no necesita un hash lento: SHA-256 basta y permite
 //! verificar rápido. Se comparan los hashes en tiempo constante.
-//!
-//! Legado v0: `dia_<prefijo>_<secreto>` con bcrypt (`hash_algo = 'bcrypt'`).
+//! Cualquier otro formato (p. ej. las claves `dia_` de la v0.1) se rechaza sin consultar la BD.
 
 use kimeku_authz::{Principal, Scope};
 use kimeku_core::crypto::{ct_eq, fill_random, sha256_hex};
@@ -14,10 +13,22 @@ use super::load_principal;
 use crate::AppError;
 
 pub const NEW_PREFIX: &str = "kmk_";
-const LEGACY_PREFIX: &str = "dia_";
+/// Hex del identificador público (`kmk_<8 hex>`).
+const PREFIX_HEX_LEN: usize = 8;
+/// Hex del secreto (64 bytes).
+const SECRET_HEX_LEN: usize = 128;
 
 pub fn looks_like_api_key(s: &str) -> bool {
-    s.starts_with(NEW_PREFIX) || s.starts_with(LEGACY_PREFIX)
+    s.starts_with(NEW_PREFIX)
+}
+
+/// Prefijo público (`kmk_<8 hex>`) si `key` tiene exactamente el formato de una clave.
+fn parse_prefix(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix(NEW_PREFIX)?;
+    let (p, secret) = rest.split_once('_')?;
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(p, PREFIX_HEX_LEN) && hex(secret, SECRET_HEX_LEN))
+        .then(|| &key[..NEW_PREFIX.len() + PREFIX_HEX_LEN])
 }
 
 /// Clave recién generada: `plaintext` se muestra UNA vez; se guarda `prefix` + `hash`.
@@ -28,9 +39,9 @@ pub struct GeneratedKey {
 }
 
 pub fn generate() -> GeneratedKey {
-    let mut p = [0u8; 4];
+    let mut p = [0u8; PREFIX_HEX_LEN / 2];
     fill_random(&mut p);
-    let mut s = [0u8; 64];
+    let mut s = [0u8; SECRET_HEX_LEN / 2];
     fill_random(&mut s);
     let prefix = format!("{NEW_PREFIX}{}", hex::encode(p));
     let plaintext = format!("{prefix}_{}", hex::encode(s));
@@ -42,81 +53,31 @@ pub fn generate() -> GeneratedKey {
     }
 }
 
-/// `(id, org_id, user_id, hash_algo, key_hash, scopes)`
-type KeyRow = (String, String, String, String, String, Vec<String>);
-
-/// Longitud máxima aceptada de una clave (las nuevas miden 141; las de la v0, ~43).
-const MAX_KEY_LEN: usize = 300;
+/// `(id, org_id, user_id, key_hash, scopes)`
+type KeyRow = (String, String, String, String, Vec<String>);
 
 /// Verifica una API key y devuelve el `Principal` con sus scopes.
 ///
-/// - Solo claves no revocadas y no expiradas, de un usuario activo de la misma
-///   organización que la clave y con rol interno (los `CLIENT` no usan la API).
-/// - SHA-256 comparado en tiempo constante; las claves de la v0 (bcrypt) se verifican
-///   una vez y se migran a SHA-256 para no pagar bcrypt en cada petición. bcrypt pasa
-///   por el semáforo global de contraseñas (503 si está saturado).
+/// - Solo claves con el formato exacto `kmk_<8 hex>_<128 hex>`, no revocadas y no
+///   expiradas, de un usuario activo de la misma organización que la clave y con rol
+///   interno (los `CLIENT` no usan la API).
+/// - SHA-256 comparado en tiempo constante.
 pub async fn verify(pool: &sqlx::PgPool, key: &str) -> Result<Option<Principal>, AppError> {
-    if key.len() > MAX_KEY_LEN || !key.is_ascii() {
+    let Some(prefix) = parse_prefix(key) else {
         return Ok(None);
-    }
-    let row: Option<KeyRow> = if let Some(rest) = key.strip_prefix(NEW_PREFIX) {
-        let Some((p, secret)) = rest.split_once('_') else {
-            return Ok(None);
-        };
-        if p.len() != 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) || secret.is_empty() {
-            return Ok(None);
-        }
-        let prefix = format!("{NEW_PREFIX}{p}");
-        sqlx::query_as(
-            "SELECT id, org_id, user_id, hash_algo, key_hash, scopes FROM api_keys
-             WHERE prefix = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
-        )
-        .bind(prefix)
-        .fetch_optional(pool)
-        .await?
-    } else if key.starts_with(LEGACY_PREFIX) {
-        // El prefijo de la v0 puede contener '_' (base64url): se busca por "empieza con".
-        // Incluye las ya migradas a SHA-256 (conservan su prefijo `dia_`).
-        sqlx::query_as(
-            "SELECT id, org_id, user_id, hash_algo, key_hash, scopes FROM api_keys
-             WHERE starts_with(prefix, 'dia_') AND starts_with($1, prefix || '_')
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
-             ORDER BY length(prefix) DESC LIMIT 1",
-        )
-        .bind(key)
-        .fetch_optional(pool)
-        .await?
-    } else {
-        None
     };
-    let Some((id, key_org, user_id, algo, stored, scopes)) = row else {
+    let row: Option<KeyRow> = sqlx::query_as(
+        "SELECT id, org_id, user_id, key_hash, scopes FROM api_keys
+         WHERE prefix = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(prefix)
+    .fetch_optional(pool)
+    .await?;
+    let Some((id, key_org, user_id, stored, scopes)) = row else {
         return Ok(None);
     };
 
-    let computed = sha256_hex(key.as_bytes());
-    let ok = match algo.as_str() {
-        "sha256" => ct_eq(computed.as_bytes(), stored.as_bytes()),
-        "bcrypt" => {
-            let key = key.to_owned();
-            let ok = kimeku_core::password::run_limited(move || {
-                bcrypt::verify(key, &stored).unwrap_or(false)
-            })
-            .await?;
-            if ok {
-                // Migración transparente a SHA-256 (mismo texto de la clave).
-                sqlx::query(
-                    "UPDATE api_keys SET hash_algo = 'sha256', key_hash = $2
-                     WHERE id = $1 AND hash_algo = 'bcrypt'",
-                )
-                .bind(&id)
-                .bind(&computed)
-                .execute(pool)
-                .await?;
-            }
-            ok
-        }
-        _ => false,
-    };
+    let ok = ct_eq(sha256_hex(key.as_bytes()).as_bytes(), stored.as_bytes());
     if !ok {
         return Ok(None);
     }
@@ -153,5 +114,27 @@ mod tests {
         assert!(k.plaintext.starts_with(&format!("{}_", k.prefix)));
         assert_eq!(k.hash, sha256_hex(k.plaintext.as_bytes()));
         assert_ne!(generate().plaintext, k.plaintext);
+        assert_eq!(parse_prefix(&k.plaintext), Some(k.prefix.as_str()));
+    }
+
+    #[test]
+    fn only_the_exact_format_is_accepted() {
+        let secret = "a".repeat(SECRET_HEX_LEN);
+        assert_eq!(
+            parse_prefix(&format!("kmk_0123abcd_{secret}")),
+            Some("kmk_0123abcd")
+        );
+        for bad in [
+            "dia_a_B-9x_otro-secreto".to_string(),
+            format!("dia_0123abcd_{secret}"),
+            "kmk_00000000_abcd".to_string(),
+            format!("kmk_0123abc_{secret}"),
+            format!("kmk_0123abcz_{secret}"),
+            format!("kmk_0123abcd_{secret}0"),
+            format!("kmk_0123abcd-{secret}"),
+            String::new(),
+        ] {
+            assert_eq!(parse_prefix(&bad), None, "{bad}");
+        }
     }
 }

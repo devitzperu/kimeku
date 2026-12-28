@@ -1,8 +1,8 @@
-//! Contraseñas: Argon2id para hashes nuevos; bcrypt solo para verificar hashes de la v0.
+//! Contraseñas: Argon2id (único formato aceptado).
 //!
 //! Calcular o verificar un hash cuesta ~20 MiB de memoria y decenas de milisegundos de
 //! CPU. En el servidor **todo** cálculo (login, registro, invitaciones, cambio de
-//! contraseña, API keys `dia_` de la v0) pasa por [`run_limited`] / [`hash_password_async`] /
+//! contraseña) pasa por [`run_limited`] / [`hash_password_async`] /
 //! [`verify_password_async`]: un semáforo global limita los cálculos simultáneos al número
 //! de CPUs (mínimo 2). Si no hay hueco en [`ACQUIRE_TIMEOUT`] se devuelve
 //! [`PasswordError::Busy`] (el servidor responde 503 con `Retry-After`) en lugar de
@@ -71,10 +71,7 @@ pub async fn hash_password_async(plain: String) -> Result<String, PasswordError>
 }
 
 /// [`verify_password`] limitado por el semáforo global.
-pub async fn verify_password_async(
-    plain: String,
-    stored: String,
-) -> Result<Verification, PasswordError> {
+pub async fn verify_password_async(plain: String, stored: String) -> Result<bool, PasswordError> {
     run_limited(move || verify_password(&plain, &stored)).await
 }
 
@@ -90,33 +87,14 @@ pub fn hash_password(plain: &str) -> Result<String, PasswordError> {
     Ok(hash.to_string())
 }
 
-/// Resultado de verificar una contraseña.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verification {
-    /// Correcta y el hash ya es Argon2id.
-    Ok,
-    /// Correcta pero el hash es de la v0 (bcrypt): conviene rehacerlo con Argon2id.
-    OkNeedsRehash,
-    Invalid,
-}
-
-pub fn verify_password(plain: &str, stored: &str) -> Verification {
-    if stored.starts_with("$2a$") || stored.starts_with("$2b$") || stored.starts_with("$2y$") {
-        return match bcrypt::verify(plain, stored) {
-            Ok(true) => Verification::OkNeedsRehash,
-            _ => Verification::Invalid,
-        };
-    }
-    match PasswordHash::new(stored) {
-        Ok(parsed)
-            if Argon2::default()
-                .verify_password(plain.as_bytes(), &parsed)
-                .is_ok() =>
-        {
-            Verification::Ok
-        }
-        _ => Verification::Invalid,
-    }
+/// `true` si `plain` corresponde al hash Argon2 `stored`. Cualquier otro formato
+/// (p. ej. bcrypt) se rechaza.
+pub fn verify_password(plain: &str, stored: &str) -> bool {
+    PasswordHash::new(stored).is_ok_and(|parsed| {
+        Argon2::default()
+            .verify_password(plain.as_bytes(), &parsed)
+            .is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -127,8 +105,8 @@ mod tests {
     fn argon2_roundtrip() {
         let h = hash_password("una-clave-larga").unwrap();
         assert!(h.starts_with("$argon2id$"));
-        assert_eq!(verify_password("una-clave-larga", &h), Verification::Ok);
-        assert_eq!(verify_password("otra", &h), Verification::Invalid);
+        assert!(verify_password("una-clave-larga", &h));
+        assert!(!verify_password("otra", &h));
     }
 
     #[tokio::test]
@@ -146,21 +124,19 @@ mod tests {
         assert!(t.elapsed() >= ACQUIRE_TIMEOUT);
         drop(all);
         let h = hash_password_async("una-clave-larga".into()).await.unwrap();
-        assert_eq!(
+        assert!(
             verify_password_async("una-clave-larga".into(), h)
                 .await
-                .unwrap(),
-            Verification::Ok
+                .unwrap()
         );
     }
 
     #[test]
-    fn bcrypt_legacy() {
-        let h = bcrypt::hash("legado123", 4).unwrap();
-        assert_eq!(
-            verify_password("legado123", &h),
-            Verification::OkNeedsRehash
-        );
-        assert_eq!(verify_password("x", &h), Verification::Invalid);
+    fn non_argon2_hashes_are_rejected() {
+        // Un hash con formato bcrypt no se acepta: solo Argon2.
+        let bcrypt = "$2a$04$LC.7doBPyKRLihf9mIVZluHY5cxWXhf/cib3hX41ao5KnyuCyZ0Za";
+        assert!(!verify_password("legado123", bcrypt));
+        assert!(!verify_password("x", "texto-plano"));
+        assert!(!verify_password("", ""));
     }
 }

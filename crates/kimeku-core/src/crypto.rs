@@ -6,7 +6,7 @@
 //! - Cifrado AES-256-GCM con **llavero versionado**: `enc:v2:<kid>:<base64url(nonce||ciphertext)>`.
 //!   Se puede rotar la clave sin perder datos: las claves viejas siguen descifrando
 //!   hasta que `kimeku secrets reencrypt` recifra todo con la clave activa.
-//! - Lectura del formato de la v0 (`enc:v1:...`) para migrar tokens existentes.
+//!   Es el único formato cifrado: cualquier otro (p. ej. `enc:v1:` de la v0.1) es un error.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -132,24 +132,13 @@ impl EncryptionKey {
 #[derive(Clone, Debug, Default)]
 pub struct Keyring {
     keys: Vec<EncryptionKey>,
-    /// Clave de la v0 (`INTEGRATIONS_ENCRYPTION_KEY`) para leer `enc:v1:`.
-    legacy_v1: Option<EncryptionKey>,
 }
 
 const PREFIX_V2: &str = "enc:v2:";
-const PREFIX_V1: &str = "enc:v1:";
 
 impl Keyring {
     pub fn new(keys: Vec<EncryptionKey>) -> Self {
-        Self {
-            keys,
-            legacy_v1: None,
-        }
-    }
-
-    pub fn with_legacy_v1(mut self, key: Option<EncryptionKey>) -> Self {
-        self.legacy_v1 = key;
-        self
+        Self { keys }
     }
 
     pub fn active_kid(&self) -> Option<&str> {
@@ -157,7 +146,7 @@ impl Keyring {
     }
 
     pub fn is_encrypted(value: &str) -> bool {
-        value.starts_with(PREFIX_V2) || value.starts_with(PREFIX_V1)
+        value.starts_with(PREFIX_V2)
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<String, CryptoError> {
@@ -179,57 +168,25 @@ impl Keyring {
     }
 
     pub fn decrypt(&self, value: &str) -> Result<Zeroizing<String>, CryptoError> {
-        if let Some(rest) = value.strip_prefix(PREFIX_V2) {
-            let (kid, b64) = rest.split_once(':').ok_or(CryptoError::Format)?;
-            let key = self
-                .keys
-                .iter()
-                .find(|k| k.kid == kid)
-                .ok_or_else(|| CryptoError::UnknownKey(kid.to_string()))?;
-            let blob = URL_SAFE_NO_PAD
-                .decode(b64)
-                .map_err(|_| CryptoError::Format)?;
-            if blob.len() < 12 + 16 {
-                return Err(CryptoError::Format);
-            }
-            let (nonce, ct) = blob.split_at(12);
-            let pt = key
-                .cipher()
-                .decrypt(
-                    &Nonce::try_from(nonce).map_err(|_| CryptoError::Decrypt)?,
-                    ct,
-                )
-                .map_err(|_| CryptoError::Decrypt)?;
-            return String::from_utf8(pt)
-                .map(Zeroizing::new)
-                .map_err(|_| CryptoError::Format);
-        }
-        if value.starts_with(PREFIX_V1) {
-            return self.decrypt_v1(value);
-        }
-        Err(CryptoError::Format)
-    }
-
-    /// Formato v0: `enc:v1:<iv_b64>:<base64(ciphertext || tag)>` (base64 estándar, IV de 12 bytes).
-    fn decrypt_v1(&self, value: &str) -> Result<Zeroizing<String>, CryptoError> {
+        let rest = value.strip_prefix(PREFIX_V2).ok_or(CryptoError::Format)?;
+        let (kid, b64) = rest.split_once(':').ok_or(CryptoError::Format)?;
         let key = self
-            .legacy_v1
-            .as_ref()
-            .ok_or_else(|| CryptoError::UnknownKey("v1".into()))?;
-        let rest = value.strip_prefix(PREFIX_V1).ok_or(CryptoError::Format)?;
-        let (iv_b64, payload_b64) = rest.split_once(':').ok_or(CryptoError::Format)?;
-        let iv = STANDARD.decode(iv_b64).map_err(|_| CryptoError::Format)?;
-        let payload = STANDARD
-            .decode(payload_b64)
+            .keys
+            .iter()
+            .find(|k| k.kid == kid)
+            .ok_or_else(|| CryptoError::UnknownKey(kid.to_string()))?;
+        let blob = URL_SAFE_NO_PAD
+            .decode(b64)
             .map_err(|_| CryptoError::Format)?;
-        if iv.len() != 12 || payload.len() < 17 {
+        if blob.len() < 12 + 16 {
             return Err(CryptoError::Format);
         }
+        let (nonce, ct) = blob.split_at(12);
         let pt = key
             .cipher()
             .decrypt(
-                &Nonce::try_from(&iv[..]).map_err(|_| CryptoError::Decrypt)?,
-                payload.as_ref(),
+                &Nonce::try_from(nonce).map_err(|_| CryptoError::Decrypt)?,
+                ct,
             )
             .map_err(|_| CryptoError::Decrypt)?;
         String::from_utf8(pt)
@@ -244,7 +201,7 @@ impl Keyring {
                 .split_once(':')
                 .map(|(k, _)| k != active)
                 .unwrap_or(false),
-            _ => value.starts_with(PREFIX_V1),
+            _ => false,
         }
     }
 }
@@ -285,6 +242,19 @@ mod tests {
         let last = enc.pop().unwrap();
         enc.push(if last == 'A' { 'B' } else { 'A' });
         assert!(ring.decrypt(&enc).is_err());
+    }
+
+    #[test]
+    fn only_v2_format_is_accepted() {
+        let ring = Keyring::new(vec![
+            EncryptionKey::new("k1", &EncryptionKey::generate_b64()).unwrap(),
+        ]);
+        // Formato de la v0.1: ya no se reconoce ni se descifra.
+        let v1 = "enc:v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!Keyring::is_encrypted(v1));
+        assert!(!ring.needs_reencrypt(v1));
+        assert!(matches!(ring.decrypt(v1), Err(CryptoError::Format)));
+        assert!(matches!(ring.decrypt("texto"), Err(CryptoError::Format)));
     }
 
     #[test]

@@ -123,7 +123,6 @@ export function ApiKeysPage() {
                         <p className="font-medium">{k.name}</p>
                         <p className="font-mono text-xs text-fg-muted">
                           {k.prefix}…{all && ` · ${k.userName}`}
-                          {k.legacy && " · heredada"}
                         </p>
                       </TableCell>
                       <TableCell>

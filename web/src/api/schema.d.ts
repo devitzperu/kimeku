@@ -1699,8 +1699,6 @@ export interface components {
             expiresAt?: string | null;
             id: string;
             lastUsedAt?: string | null;
-            /** @description Clave de la v0 todavía sin migrar a SHA-256. */
-            legacy: boolean;
             name: string;
             /** @description Parte pública de la clave (`kmk_xxxxxxxx`), para reconocerla. */
             prefix: string;

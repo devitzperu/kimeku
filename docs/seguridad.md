@@ -11,8 +11,8 @@ Usa los avisos de seguridad privados del repositorio en GitHub (pestaña *Securi
 ### Autenticación
 - **Sesiones de navegador** guardadas en la base de datos (se pueden revocar). Cookie `kimeku_session` con `HttpOnly` y `SameSite=Lax`; con `public_url` https se llama `__Host-kimeku_session` (`Secure`, `Path=/`, sin `Domain`) y el servidor envía `Strict-Transport-Security` (1 año, subdominios incluidos). Vida configurable con `session_ttl_hours`.
 - **CSRF**: toda petición con cookie que modifica datos (POST/PUT/PATCH/DELETE) exige la cabecera `X-CSRF-Token`, que devuelve `GET /api/auth/me`.
-- **API keys** (`X-API-Key: kmk_<prefijo>_<secreto>` o `Authorization: Bearer kmk_...`): secreto de 512 bits, se muestran una sola vez y en la base solo se guarda su SHA-256. Tienen scopes y caducidad opcional. Una API key no puede crear otras API keys. Las claves `dia_` de la v0.1 (bcrypt) se siguen aceptando.
-- **Contraseñas** con Argon2id; los hashes bcrypt de la v0.1 se verifican. Todo cálculo de hash pasa por un semáforo global (número de CPUs, mínimo 2): si se satura, el servidor responde 503 con `Retry-After` en vez de encolar trabajo sin límite.
+- **API keys** (`X-API-Key: kmk_<prefijo>_<secreto>` o `Authorization: Bearer kmk_...`): secreto de 512 bits, se muestran una sola vez y en la base solo se guarda su SHA-256. Tienen scopes y caducidad opcional. Una API key no puede crear otras API keys. Solo se acepta el formato exacto `kmk_<8 hex>_<128 hex>`: cualquier otro (p. ej. las claves `dia_` de la v0.1) se rechaza sin consultar la base.
+- **Contraseñas** con Argon2id, único formato aceptado (los hashes bcrypt de la v0.1 se rechazan: la 0.2 no es compatible con la 0.1.x). Todo cálculo de hash pasa por un semáforo global (número de CPUs, mínimo 2): si se satura, el servidor responde 503 con `Retry-After` en vez de encolar trabajo sin límite.
 - **Registro** solo por invitación salvo `open_signup = true`. Una invitación solo vale mientras quien la emitió siga siendo ADMIN activo.
 
 ### Autorización
@@ -21,7 +21,7 @@ Usa los avisos de seguridad privados del repositorio en GitHub (pestaña *Securi
 - Un recurso de otra organización o no visible responde 404, para no revelar que existe.
 
 ### Cifrado y secretos
-- Tokens OAuth, secretos de webhooks y valores de cabeceras de los nodos `http_request` se cifran con AES-256-GCM. Cada valor lleva el id de la clave (`enc:v2:<kid>:…`), lo que permite rotar sin perder datos (`kimeku secrets rotate encryption` + `kimeku secrets reencrypt`).
+- Tokens OAuth, secretos de webhooks y valores de cabeceras de los nodos `http_request` se cifran con AES-256-GCM. Cada valor lleva el id de la clave (`enc:v2:<kid>:…`), lo que permite rotar sin perder datos (`kimeku secrets rotate encryption` + `kimeku secrets reencrypt`). Es el único formato cifrado aceptado (el `enc:v1:` de la v0.1 da error al descifrar).
 - Las sesiones se firman con un llavero: rotar agrega una clave nueva sin cerrar sesiones; `--force` las invalida todas.
 - `secrets.env` se escribe con permisos `0600`; el CLI nunca imprime secretos salvo los de `secrets generate` y `apikey create`. `doctor` revisa su fuerza y permisos.
 - Los logs registran la plantilla de la ruta (`/api/auth/invitations/{token}`), nunca la URI real.
@@ -51,7 +51,7 @@ Revisión del código de la v0.2 antes de publicarla. Todo lo encontrado se corr
 
 | Área | Hallazgo | Corrección |
 |---|---|---|
-| Contraseñas | Calcular hashes sin límite permitía agotar CPU y memoria con peticiones de login | Semáforo global para Argon2/bcrypt con respuesta 503 |
+| Contraseñas | Calcular hashes sin límite permitía agotar CPU y memoria con peticiones de login | Semáforo global para Argon2 con respuesta 503 |
 | Intentos | Límites solo por IP; detrás de un proxy todos compartían la IP; `X-Forwarded-For` no era confiable | Límite adicional por cuenta, reserva atómica de intentos, IPv6 por /64 y `trusted_proxies` |
 | Invitaciones | Podían seguir valiendo tras degradar a quien invitó | Solo valen con un ADMIN activo; se borran al degradarlo, desactivarlo o eliminarlo |
 | API keys | Una API key podía crear otras | Prohibido (403) |

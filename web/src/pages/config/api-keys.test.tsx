@@ -49,7 +49,6 @@ describe("API keys", () => {
             scopes: (posted as { scopes: string[] }).scopes,
             userId: "u1",
             userName: "Ana",
-            legacy: false,
             createdAt: new Date().toISOString(),
             expiresAt: null,
             lastUsedAt: null,

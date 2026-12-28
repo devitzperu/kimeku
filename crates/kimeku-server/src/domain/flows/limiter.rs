@@ -148,15 +148,6 @@ pub fn looks_like_uuid(s: &str) -> bool {
         })
 }
 
-/// `true` si `s` tiene la forma de un id de Kimeku: UUID (filas nuevas) o cuid (filas
-/// migradas desde la v0: minúsculas y dígitos, 20 a 32 caracteres).
-pub fn looks_like_id(s: &str) -> bool {
-    looks_like_uuid(s)
-        || ((20..=32).contains(&s.len())
-            && s.bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +194,8 @@ mod tests {
         assert!(!looks_like_uuid("019b1c2e7a3f7c0080000123456789ab"));
         assert!(!looks_like_uuid("../../etc/passwd"));
         assert!(!looks_like_uuid(""));
-        assert!(looks_like_id("clx2abcde0000qwertyuiop12"));
-        assert!(!looks_like_id("Robert'); DROP TABLE"));
+        // Los ids de Kimeku son siempre UUID: un cuid (formato de la v0.1) no vale.
+        assert!(!looks_like_uuid("clx2abcde0000qwertyuiop12"));
+        assert!(!looks_like_uuid("Robert'); DROP TABLE"));
     }
 }
