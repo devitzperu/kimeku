@@ -10,6 +10,7 @@
 //! - [`web`]: frontend embebido (SPA) y cabeceras de seguridad.
 
 pub mod activity;
+pub mod attachments;
 pub mod auth;
 pub mod error;
 pub mod jobs;
