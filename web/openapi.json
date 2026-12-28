@@ -2027,6 +2027,74 @@
         ]
       }
     },
+    "/api/flow-executions": {
+      "get": {
+        "tags": [
+          "flows"
+        ],
+        "summary": "Ejecuciones de todos los flows que el usuario puede leer. La autorización está en la\nconsulta y replica `can(Read, Flow)`: interno (no `CLIENT`) de la organización y proceso\nvisible (ADMIN, proceso sin áreas, miembro de alguna de sus áreas o autor del proceso).",
+        "operationId": "list_all_executions",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "PENDING | RUNNING | WAITING_INPUT | COMPLETED | FAILED | CANCELLED",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "flowId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "processId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1-200 (por defecto 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalExecutionList"
+                }
+              }
+            }
+          },
+          "400": {},
+          "401": {},
+          "403": {}
+        }
+      }
+    },
     "/api/flow-executions/{id}": {
       "get": {
         "tags": [
@@ -2231,6 +2299,39 @@
           "401": {},
           "403": {},
           "404": {}
+        }
+      }
+    },
+    "/api/flows/cron-preview": {
+      "post": {
+        "tags": [
+          "flows"
+        ],
+        "summary": "Valida una expresión cron y devuelve sus 3 próximas ejecuciones (no guarda nada).",
+        "operationId": "cron_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CronConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronPreview"
+                }
+              }
+            }
+          },
+          "400": {},
+          "401": {},
+          "403": {}
         }
       }
     },
@@ -8210,8 +8311,9 @@
               "null"
             ],
             "items": {
-              "type": "object"
-            }
+              "$ref": "#/components/schemas/Trigger"
+            },
+            "description": "Disparadores: `{\"type\":\"manual\"}`, `{\"type\":\"webhook\"}` o\n`{\"type\":\"cron\",\"config\":{\"expression\",\"timezone\"}}` (máx. 10)."
           }
         },
         "additionalProperties": false
@@ -8431,6 +8533,80 @@
         ],
         "description": "Clave recién creada: `key` se muestra UNA sola vez."
       },
+      "CronConfig": {
+        "type": "object",
+        "description": "Configuración de un disparador cron.",
+        "required": [
+          "expression"
+        ],
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "Expresión de 5 campos (`min hora día mes día-semana`) o alias (`@daily`…).",
+            "example": "0 9 * * 1-5"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Zona horaria IANA (por defecto `UTC`).",
+            "example": "America/Lima"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CronPreview": {
+        "type": "object",
+        "required": [
+          "expression",
+          "timezone",
+          "nextRuns"
+        ],
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "Expresión normalizada."
+          },
+          "nextRuns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Las 3 próximas ejecuciones (RFC 3339, UTC)."
+          },
+          "timezone": {
+            "type": "string"
+          }
+        }
+      },
+      "CronSchedule": {
+        "type": "object",
+        "description": "Estado de un disparador cron.",
+        "required": [
+          "expression",
+          "timezone"
+        ],
+        "properties": {
+          "expression": {
+            "type": "string"
+          },
+          "lastScheduledFor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Última ocurrencia encolada."
+          },
+          "nextRunAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Próxima ejecución programada (RFC 3339); `null` si el flow está desactivado."
+          },
+          "timezone": {
+            "type": "string"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "required": [
@@ -8512,6 +8688,33 @@
           }
         }
       },
+      "ExecutionListItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecutionSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "flowName",
+              "processId",
+              "processTitle"
+            ],
+            "properties": {
+              "flowName": {
+                "type": "string"
+              },
+              "processId": {
+                "type": "string"
+              },
+              "processTitle": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Ejecución en la lista global, con el flow y el proceso."
+      },
       "ExecutionSummary": {
         "type": "object",
         "required": [
@@ -8557,6 +8760,13 @@
           "runAfter": {
             "type": "string"
           },
+          "scheduledFor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ocurrencia cron que la originó (solo `triggeredBy = cron`)."
+          },
           "startedAt": {
             "type": [
               "string",
@@ -8569,7 +8779,7 @@
           },
           "triggeredBy": {
             "type": "string",
-            "description": "webhook | manual | api"
+            "description": "manual | api | webhook | cron"
           },
           "triggeredByUser": {
             "type": [
@@ -8619,7 +8829,8 @@
             "required": [
               "nodes",
               "edges",
-              "triggers"
+              "triggers",
+              "cronSchedules"
             ],
             "properties": {
               "createdBy": {
@@ -8627,6 +8838,13 @@
                   "string",
                   "null"
                 ]
+              },
+              "cronSchedules": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/CronSchedule"
+                },
+                "description": "Programación de los disparadores cron (vacío si no hay)."
               },
               "edges": {
                 "type": "array",
@@ -8643,7 +8861,7 @@
               "triggers": {
                 "type": "array",
                 "items": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/Trigger"
                 }
               },
               "updatedBy": {
@@ -8755,6 +8973,26 @@
           "version": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "GlobalExecutionList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionListItem"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -10715,6 +10953,57 @@
           }
         }
       },
+      "Trigger": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "manual"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "config",
+              "type"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/components/schemas/CronConfig"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "cron"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Disparador declarado del flow (formato estricto; campos desconocidos = error).\n\n- `{\"type\": \"manual\"}`: ejecución manual (`POST /flows/{id}/run`). Informativo: la\n  ejecución manual siempre está disponible para quien puede ejecutar el flow.\n- `{\"type\": \"webhook\"}`: informativo; el webhook se habilita con su propio token.\n- `{\"type\": \"cron\", \"config\": {\"expression\", \"timezone\"}}`: el planificador encola una\n  ejecución en cada ocurrencia mientras el flow está activo (ver `cron` y\n  `jobs::flow_scheduler`)."
+      },
       "UnsubscribeInput": {
         "type": "object",
         "required": [
@@ -10821,8 +11110,9 @@
               "null"
             ],
             "items": {
-              "type": "object"
-            }
+              "$ref": "#/components/schemas/Trigger"
+            },
+            "description": "Disparadores: `{\"type\":\"manual\"}`, `{\"type\":\"webhook\"}` o\n`{\"type\":\"cron\",\"config\":{\"expression\",\"timezone\"}}` (máx. 10)."
           }
         },
         "additionalProperties": false

@@ -417,6 +417,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/flow-executions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ejecuciones de todos los flows que el usuario puede leer. La autorización está en la
+         *     consulta y replica `can(Read, Flow)`: interno (no `CLIENT`) de la organización y proceso
+         *     visible (ADMIN, proceso sin áreas, miembro de alguna de sus áreas o autor del proceso).
+         */
+        get: operations["list_all_executions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/flow-executions/{id}": {
         parameters: {
             query?: never;
@@ -636,6 +657,23 @@ export interface paths {
         put?: never;
         post: operations["create_webhook_token"];
         delete: operations["revoke_webhook_token"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/flows/cron-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Valida una expresión cron y devuelve sus 3 próximas ejecuciones (no guarda nada). */
+        post: operations["cron_preview"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1954,7 +1992,11 @@ export interface components {
             nodes: Record<string, never>[];
             note?: string | null;
             processId: string;
-            triggers?: Record<string, never>[] | null;
+            /**
+             * @description Disparadores: `{"type":"manual"}`, `{"type":"webhook"}` o
+             *     `{"type":"cron","config":{"expression","timezone"}}` (máx. 10).
+             */
+            triggers?: components["schemas"]["Trigger"][] | null;
         };
         CreateHistorial: {
             notes?: string | null;
@@ -2002,6 +2044,35 @@ export interface components {
             tagIds?: string[];
             title: string;
         };
+        /** @description Configuración de un disparador cron. */
+        CronConfig: {
+            /**
+             * @description Expresión de 5 campos (`min hora día mes día-semana`) o alias (`@daily`…).
+             * @example 0 9 * * 1-5
+             */
+            expression: string;
+            /**
+             * @description Zona horaria IANA (por defecto `UTC`).
+             * @example America/Lima
+             */
+            timezone?: string;
+        };
+        CronPreview: {
+            /** @description Expresión normalizada. */
+            expression: string;
+            /** @description Las 3 próximas ejecuciones (RFC 3339, UTC). */
+            nextRuns: string[];
+            timezone: string;
+        };
+        /** @description Estado de un disparador cron. */
+        CronSchedule: {
+            expression: string;
+            /** @description Última ocurrencia encolada. */
+            lastScheduledFor?: string | null;
+            /** @description Próxima ejecución programada (RFC 3339); `null` si el flow está desactivado. */
+            nextRunAt?: string | null;
+            timezone: string;
+        };
         ErrorBody: {
             error: components["schemas"]["ErrorDetail"];
         };
@@ -2022,6 +2093,12 @@ export interface components {
             items: components["schemas"]["ExecutionSummary"][];
             nextCursor?: string | null;
         };
+        /** @description Ejecución en la lista global, con el flow y el proceso. */
+        ExecutionListItem: components["schemas"]["ExecutionSummary"] & {
+            flowName: string;
+            processId: string;
+            processTitle: string;
+        };
         ExecutionSummary: {
             /** Format: int32 */
             attempts: number;
@@ -2033,10 +2110,12 @@ export interface components {
             flowVersion: number;
             id: string;
             runAfter: string;
+            /** @description Ocurrencia cron que la originó (solo `triggeredBy = cron`). */
+            scheduledFor?: string | null;
             startedAt?: string | null;
             /** @description PENDING | RUNNING | WAITING_INPUT | COMPLETED | FAILED | CANCELLED */
             status: string;
-            /** @description webhook | manual | api */
+            /** @description manual | api | webhook | cron */
             triggeredBy: string;
             triggeredByUser?: string | null;
         };
@@ -2051,9 +2130,11 @@ export interface components {
         /** @description Flow completo (nodos y aristas en formato `@xyflow/react`). */
         FlowDetail: components["schemas"]["FlowSummary"] & {
             createdBy?: string | null;
+            /** @description Programación de los disparadores cron (vacío si no hay). */
+            cronSchedules: components["schemas"]["CronSchedule"][];
             edges: Record<string, never>[];
             nodes: Record<string, never>[];
-            triggers: Record<string, never>[];
+            triggers: components["schemas"]["Trigger"][];
             updatedBy?: string | null;
             versionNote?: string | null;
         };
@@ -2083,6 +2164,10 @@ export interface components {
             updatedAt: string;
             /** Format: int32 */
             version: number;
+        };
+        GlobalExecutionList: {
+            items: components["schemas"]["ExecutionListItem"][];
+            nextCursor?: string | null;
         };
         Health: {
             status: string;
@@ -2623,6 +2708,27 @@ export interface components {
             nextOccurrence?: components["schemas"]["TodoView"] | null;
             todo: components["schemas"]["TodoView"];
         };
+        /**
+         * @description Disparador declarado del flow (formato estricto; campos desconocidos = error).
+         *
+         *     - `{"type": "manual"}`: ejecución manual (`POST /flows/{id}/run`). Informativo: la
+         *       ejecución manual siempre está disponible para quien puede ejecutar el flow.
+         *     - `{"type": "webhook"}`: informativo; el webhook se habilita con su propio token.
+         *     - `{"type": "cron", "config": {"expression", "timezone"}}`: el planificador encola una
+         *       ejecución en cada ocurrencia mientras el flow está activo (ver `cron` y
+         *       `jobs::flow_scheduler`).
+         */
+        Trigger: {
+            /** @enum {string} */
+            type: "manual";
+        } | {
+            /** @enum {string} */
+            type: "webhook";
+        } | {
+            config: components["schemas"]["CronConfig"];
+            /** @enum {string} */
+            type: "cron";
+        };
         UnsubscribeInput: {
             endpoint: string;
         };
@@ -2650,7 +2756,11 @@ export interface components {
             nodes: Record<string, never>[];
             /** @description Nota del cambio (queda en el historial de versiones). */
             note?: string | null;
-            triggers?: Record<string, never>[] | null;
+            /**
+             * @description Disparadores: `{"type":"manual"}`, `{"type":"webhook"}` o
+             *     `{"type":"cron","config":{"expression","timezone"}}` (máx. 10).
+             */
+            triggers?: components["schemas"]["Trigger"][] | null;
         };
         /** @description Edición completa de los datos del nodo (`userId: null` desvincula al usuario). */
         UpdateOrgNode: {
@@ -4428,6 +4538,51 @@ export interface operations {
             };
         };
     };
+    list_all_executions: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                flowId?: string;
+                /** @description 1-200 (por defecto 50). */
+                limit?: number;
+                processId?: string;
+                /** @description PENDING | RUNNING | WAITING_INPUT | COMPLETED | FAILED | CANCELLED */
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalExecutionList"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_execution: {
         parameters: {
             query?: never;
@@ -5190,6 +5345,47 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    cron_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CronConfig"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronPreview"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

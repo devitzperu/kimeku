@@ -36,6 +36,7 @@ hex.workspace = true
 zeroize.workspace = true
 infer.workspace = true
 rrule.workspace = true
+croner.workspace = true
 chrono.workspace = true
 p256.workspace = true
 hkdf.workspace = true

@@ -1,9 +1,11 @@
 //! Acceso a datos de flows compartido por la API y el motor.
 
+use jiff::Timestamp;
 use kimeku_authz::{Action, Principal, ProcessInfo, Resource, can};
 use serde_json::Value;
 use sqlx::PgConnection;
 
+use super::cron::{self, Schedule};
 use crate::AppError;
 
 /// Canal de LISTEN/NOTIFY para despertar al worker.
@@ -169,6 +171,96 @@ pub async fn enqueue(
     .await?;
     notify(conn, &id).await?;
     Ok(id)
+}
+
+/// Encola la ejecución de una ocurrencia cron (fila del flow bloqueada `FOR SHARE` o
+/// `FOR UPDATE`). Devuelve `None` si esa ocurrencia ya tenía ejecución (índice único
+/// `flow_executions_cron_slot_uniq`), así nunca se encola dos veces.
+pub async fn enqueue_cron(
+    conn: &mut PgConnection,
+    flow: &FlowRow,
+    schedule: &Schedule,
+    scheduled_for: Timestamp,
+) -> Result<Option<String>, AppError> {
+    ensure_version_snapshot(&mut *conn, &flow.id).await?;
+    let input = serde_json::json!({
+        "scheduledFor": cron::rfc3339(scheduled_for),
+        "cron": {"expression": schedule.expression, "timezone": schedule.timezone},
+    });
+    let id: Option<String> = sqlx::query_scalar(
+        "INSERT INTO flow_executions
+           (org_id, flow_id, flow_version, status, triggered_by, input, cron_trigger_key, scheduled_for)
+         VALUES ($1, $2, $3, 'PENDING', 'cron', $4, $5, $6::timestamptz)
+         ON CONFLICT (flow_id, cron_trigger_key, scheduled_for) WHERE scheduled_for IS NOT NULL
+         DO NOTHING
+         RETURNING id",
+    )
+    .bind(&flow.org_id)
+    .bind(&flow.id)
+    .bind(flow.version)
+    .bind(&input)
+    .bind(schedule.key())
+    .bind(cron::rfc3339(scheduled_for))
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = &id {
+        notify(conn, id).await?;
+    }
+    Ok(id)
+}
+
+/// Sincroniza `flow_cron_triggers` con la definición del flow (llamar con la fila del flow
+/// bloqueada `FOR UPDATE`, tras guardar, restaurar, activar o desactivar).
+///
+/// - Se borran los disparadores que ya no están en la definición.
+/// - Flow activo: los disparadores nuevos se programan en su próxima ocurrencia después de
+///   `now`; los que no cambiaron conservan su `next_run_at` pendiente (así guardar no se salta
+///   una ocurrencia que el planificador aún no procesó) y, si no tenían (flow que estaba
+///   desactivado), se calcula.
+/// - Flow desactivado: `next_run_at` = NULL (no se programa nada).
+pub async fn sync_cron_triggers(
+    conn: &mut PgConnection,
+    flow_id: &str,
+    now: Timestamp,
+) -> Result<(), AppError> {
+    let (org_id, triggers, active): (String, Value, bool) =
+        sqlx::query_as("SELECT org_id, triggers, active FROM flow_definitions WHERE id = $1")
+            .bind(flow_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let schedules = cron::schedules_from_triggers(&triggers);
+    let keys: Vec<String> = schedules.iter().map(Schedule::key).collect();
+    sqlx::query(
+        "DELETE FROM flow_cron_triggers WHERE flow_id = $1 AND NOT (trigger_key = ANY($2))",
+    )
+    .bind(flow_id)
+    .bind(&keys)
+    .execute(&mut *conn)
+    .await?;
+    for s in &schedules {
+        let next = if active {
+            s.next_after(now).map(cron::rfc3339)
+        } else {
+            None
+        };
+        sqlx::query(
+            "INSERT INTO flow_cron_triggers (flow_id, org_id, trigger_key, expression, timezone, next_run_at)
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+             ON CONFLICT (flow_id, trigger_key) DO UPDATE
+               SET next_run_at = CASE WHEN $7 THEN coalesce(flow_cron_triggers.next_run_at, EXCLUDED.next_run_at)
+                                      ELSE NULL END",
+        )
+        .bind(flow_id)
+        .bind(&org_id)
+        .bind(s.key())
+        .bind(&s.expression)
+        .bind(&s.timezone)
+        .bind(next)
+        .bind(active)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// `pg_notify` (se entrega al confirmar la transacción).

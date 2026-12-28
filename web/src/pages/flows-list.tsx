@@ -1,5 +1,5 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
-import { Loader2, Plus, Webhook, Workflow } from "lucide-react"
+import { Activity, Loader2, Plus, Webhook, Workflow } from "lucide-react"
 import { useFlowList } from "@/api/flows"
 import { useRole } from "@/api/lookups"
 import { useProcessList } from "@/api/processes"
@@ -29,14 +29,22 @@ export function FlowsListPage() {
         title={def.title}
         description={def.description}
         actions={
-          canWrite && (
-            <Button asChild size="sm">
-              <Link to="/flows/nuevo" search={{ processId }}>
-                <Plus className="h-3.5 w-3.5" aria-hidden />
-                Nuevo flujo
+          <>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/flows/ejecuciones" search={{ processId }}>
+                <Activity className="h-3.5 w-3.5" aria-hidden />
+                Ejecuciones
               </Link>
             </Button>
-          )
+            {canWrite && (
+              <Button asChild size="sm">
+                <Link to="/flows/nuevo" search={{ processId }}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden />
+                  Nuevo flujo
+                </Link>
+              </Button>
+            )}
+          </>
         }
       />
 

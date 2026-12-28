@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { defaultData, fromServerGraph, NODE_TYPES, REDACTED, toFlowJson, toServerGraph, validateFlow, type FlowGraph, type HeaderRow } from "./flow-model"
+import { defaultData, fromServerGraph, looksLikeCron, NODE_TYPES, REDACTED, toFlowJson, toServerGraph, validateFlow, validateNodeData, type FlowGraph, type HeaderRow } from "./flow-model"
 
 describe("flow-model", () => {
   it("toFlowJson quita los campos internos de xyflow y redondea posiciones", () => {
@@ -65,7 +65,7 @@ describe("flow-model", () => {
   it("convierte al formato estricto del servidor (triggers, sourceHandle solo en condiciones, JSON)", () => {
     const graph: FlowGraph = {
       nodes: [
-        { id: "s", type: "start", position: { x: 0, y: 0 }, data: { label: "Inicio", trigger: "schedule", cron: "0 9 * * 1" } },
+        { id: "s", type: "start", position: { x: 0, y: 0 }, data: { label: "Inicio", trigger: "schedule", schedules: [{ expression: " 0  9 * * 1", timezone: "America/Lima" }, { expression: "@daily", timezone: "" }] } },
         { id: "v", type: "set", position: { x: 0, y: 0 }, data: { label: "Datos", assignments: [{ key: "total", value: "10" }, { key: "nombre", value: "{{input.n}}" }] } },
         { id: "c", type: "condition", position: { x: 0, y: 0 }, data: { label: "¿Mucho?", path: "vars.total", op: "gt", value: "5" } },
         { id: "e", type: "end", position: { x: 0, y: 0 }, data: { label: "Fin", output: '{"ok": true}' } },
@@ -77,7 +77,10 @@ describe("flow-model", () => {
       ],
     }
     const out = toServerGraph(graph)
-    expect(out.triggers).toEqual([{ type: "cron", config: { cron: "0 9 * * 1" } }])
+    expect(out.triggers).toEqual([
+      { type: "cron", config: { expression: "0 9 * * 1", timezone: "America/Lima" } },
+      { type: "cron", config: { expression: "@daily", timezone: "UTC" } },
+    ])
     expect(out.nodes[0]).toEqual({ id: "s", type: "start", position: { x: 0, y: 0 }, data: { label: "Inicio" } })
     expect(out.nodes[1]?.data).toEqual({ label: "Datos", values: { total: 10, nombre: "{{input.n}}" } })
     expect(out.nodes[2]?.data).toMatchObject({ path: "vars.total", op: "gt", value: 5 })
@@ -89,7 +92,13 @@ describe("flow-model", () => {
     ])
     // Ida y vuelta: el editor recupera los mismos datos.
     const back = fromServerGraph(out)
-    expect(back.nodes[0]?.data).toMatchObject({ trigger: "schedule", cron: "0 9 * * 1" })
+    expect(back.nodes[0]?.data).toMatchObject({
+      trigger: "schedule",
+      schedules: [
+        { expression: "0 9 * * 1", timezone: "America/Lima" },
+        { expression: "@daily", timezone: "UTC" },
+      ],
+    })
     expect(back.nodes[1]?.data.assignments).toEqual([{ key: "total", value: "10" }, { key: "nombre", value: "{{input.n}}" }])
   })
 
@@ -121,5 +130,15 @@ describe("flow-model", () => {
     // Reemplazar una: se envía el valor nuevo.
     ui.nodes[1]!.data.headers = [{ name: "Authorization", value: "Bearer nuevo" }, headers[1]!]
     expect((toServerGraph(ui).nodes[1]!.data as Record<string, unknown>).headers).toEqual({ Authorization: "Bearer nuevo", "X-Env": REDACTED })
+  })
+  it("valida las programaciones cron del inicio (5 campos, al menos una, máx. 10)", () => {
+    const ok = validateNodeData("start", { label: "Inicio", trigger: "schedule", schedules: [{ expression: "*/15 9-18 * * 1-5", timezone: "UTC" }] })
+    expect(ok).toEqual([])
+    expect(validateNodeData("start", { label: "Inicio", trigger: "schedule", schedules: [] }).join(" ")).toMatch(/al menos una programación/)
+    expect(validateNodeData("start", { label: "Inicio", trigger: "schedule", schedules: [{ expression: "* * * * * *", timezone: "UTC" }] }).join(" ")).toMatch(/5 campos/)
+    const many = Array.from({ length: 11 }, (_, i) => ({ expression: `${i} * * * *`, timezone: "UTC" }))
+    expect(validateNodeData("start", { label: "Inicio", trigger: "schedule", schedules: many }).join(" ")).toMatch(/Máximo 10/)
+    expect(looksLikeCron("@hourly")).toBe(true)
+    expect(looksLikeCron("@cada-rato")).toBe(false)
   })
 })

@@ -1,5 +1,6 @@
 //! Flows: definición (grafo validado), versiones, cola de ejecución y motor.
 //!
+//! - [`cron`]: disparadores cron (validación y próximas ocurrencias).
 //! - [`graph`]: formato de nodos/aristas (compatible con `@xyflow/react`) y validación.
 //! - [`template`]: plantillas `{{ camino }}` (sin expresiones ni evaluación de código).
 //! - [`ssrf`]: peticiones HTTP salientes con protección SSRF.
@@ -21,6 +22,7 @@ macro_rules! ts {
 }
 pub(crate) use ts;
 
+pub mod cron;
 pub mod diff;
 pub mod engine;
 pub mod graph;

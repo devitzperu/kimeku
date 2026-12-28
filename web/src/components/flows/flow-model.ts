@@ -46,15 +46,45 @@ const ctxPath = /^(input|vars|nodes|execution)(\.[^.\s]+)*$/
 const UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 3600, days: 86_400 } as const
 const MAX_DELAY = 7 * 86_400
 
+/** Máximo de disparadores cron por flow (igual que el servidor). */
+export const MAX_CRON_TRIGGERS = 10
+
+/** Programación cron de un flow: `{type:"cron", config:{expression, timezone}}` en el servidor. */
+export type CronScheduleRow = { expression: string; timezone: string }
+
+const CRON_ALIASES = new Set(["@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"])
+
+/** Comprobación rápida de forma (la validación real la hace el servidor). */
+export function looksLikeCron(expr: string): boolean {
+  const e = expr.trim().replace(/\s+/g, " ")
+  if (e.startsWith("@")) return CRON_ALIASES.has(e.toLowerCase())
+  return e.split(" ").length === 5
+}
+
 /** Fila de cabecera en el editor. `secret`: valor guardado en el servidor (se envía `REDACTED` para conservarlo). */
 export type HeaderRow = { name: string; value: string; secret?: boolean }
 
 export const nodeDataSchemas = {
-  start: z.object({
-    ...base,
-    trigger: z._default(z.enum(["manual", "webhook", "schedule"]), "manual"),
-    cron: z.optional(text(120)),
-  }),
+  start: z
+    .object({
+      ...base,
+      trigger: z._default(z.enum(["manual", "webhook", "schedule"]), "manual"),
+      schedules: z.optional(
+        z
+          .array(
+            z.object({
+              expression: required(120, "Falta la expresión cron").check(
+                z.refine(looksLikeCron, { error: "La expresión cron tiene 5 campos: minuto hora día mes día-semana (sin segundos)" }),
+              ),
+              timezone: z._default(text(64), "UTC"),
+            }),
+          )
+          .check(z.maxLength(MAX_CRON_TRIGGERS, { error: `Máximo ${MAX_CRON_TRIGGERS} programaciones` })),
+      ),
+    })
+    .check(
+      z.refine((d) => d.trigger !== "schedule" || (d.schedules?.length ?? 0) > 0, { error: "Añade al menos una programación" }),
+    ),
   end: z.object({ ...base, output: jsonText }),
   set: z.object({
     ...base,
@@ -311,14 +341,16 @@ export function textToJson(t: string | undefined): unknown {
   return t
 }
 
-function nodeFromServer(raw: Record<string, unknown>, trigger: { type: string; cron?: string }): FlowNodeJson {
+type StartTrigger = { type: "manual" | "webhook" | "schedule"; schedules: CronScheduleRow[] }
+
+function nodeFromServer(raw: Record<string, unknown>, trigger: StartTrigger): FlowNodeJson {
   const type = isFlowNodeType(raw.type) ? raw.type : "note"
   const d = (raw.data && typeof raw.data === "object" ? raw.data : {}) as Record<string, unknown>
   const common = { label: str(d.label) ?? "", description: str(d.description) }
   let data: FlowNodeData
   switch (type) {
     case "start":
-      data = { ...common, trigger: trigger.type === "cron" ? "schedule" : trigger.type === "webhook" ? "webhook" : "manual", cron: trigger.cron }
+      data = { ...common, trigger: trigger.type, schedules: trigger.schedules.length ? trigger.schedules : undefined }
       break
     case "end":
       data = { ...common, output: jsonToText(d.output) }
@@ -377,11 +409,13 @@ function nodeFromServer(raw: Record<string, unknown>, trigger: { type: string; c
 
 /** Definición del servidor (`FlowDetail` o una versión) → grafo del editor. */
 export function fromServerGraph(def: { nodes?: unknown; edges?: unknown; triggers?: unknown }): FlowGraph {
-  const triggers = Array.isArray(def.triggers) ? (def.triggers as { type?: unknown; config?: { cron?: unknown; expression?: unknown } }[]) : []
-  const first = triggers.find((t) => t.type === "cron" || t.type === "webhook") ?? triggers[0]
-  const trigger = {
-    type: typeof first?.type === "string" ? first.type : "manual",
-    cron: str(first?.config?.cron) ?? str(first?.config?.expression),
+  const triggers = Array.isArray(def.triggers) ? (def.triggers as { type?: unknown; config?: { expression?: unknown; timezone?: unknown } }[]) : []
+  const schedules = triggers
+    .filter((t) => t.type === "cron")
+    .map((t) => ({ expression: str(t.config?.expression) ?? "", timezone: str(t.config?.timezone) ?? "UTC" }))
+  const trigger: StartTrigger = {
+    type: schedules.length ? "schedule" : triggers.some((t) => t.type === "webhook") ? "webhook" : "manual",
+    schedules,
   }
   const nodes = (Array.isArray(def.nodes) ? def.nodes : [])
     .filter((n): n is Record<string, unknown> => !!n && typeof n === "object" && typeof (n as { id?: unknown }).id === "string")
@@ -471,9 +505,11 @@ export function toServerGraph(g: FlowGraph): ServerFlowGraph {
   const types = new Map(g.nodes.map((n) => [n.id, n.type]))
   const start = g.nodes.find((n) => n.type === "start")
   const trig = str(start?.data.trigger) ?? "manual"
-  const cron = str(start?.data.cron)?.trim()
+  const schedules = (Array.isArray(start?.data.schedules) ? start.data.schedules : []) as CronScheduleRow[]
   const triggers: Record<string, unknown>[] =
-    trig === "schedule" ? [{ type: "cron", ...(cron ? { config: { cron } } : {}) }] : [{ type: trig === "webhook" ? "webhook" : "manual" }]
+    trig === "schedule"
+      ? schedules.map((s) => ({ type: "cron", config: { expression: s.expression.trim().replace(/\s+/g, " "), timezone: s.timezone || "UTC" } }))
+      : [{ type: trig === "webhook" ? "webhook" : "manual" }]
   return {
     nodes: g.nodes.map(nodeToServer),
     edges: g.edges.map((e) => {

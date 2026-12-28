@@ -5,7 +5,8 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { type FlowNodeData, type FlowNodeType, type HeaderRow, REDACTED, validateNodeData } from "./flow-model"
+import { browserTimeZone, CronTriggerEditor } from "./cron-trigger-editor"
+import { type CronScheduleRow, type FlowNodeData, type FlowNodeType, type HeaderRow, REDACTED, validateNodeData } from "./flow-model"
 import { type FlowNode, NODE_META } from "./flow-nodes"
 
 type Patch = Partial<FlowNodeData>
@@ -161,7 +162,13 @@ function TypeFields({
             id={id("trigger")}
             label="Disparador"
             value={str(data.trigger) || "manual"}
-            onValueChange={(v) => onChange({ trigger: v })}
+            onValueChange={(v) =>
+              onChange(
+                v === "schedule" && !(Array.isArray(data.schedules) && data.schedules.length)
+                  ? { trigger: v, schedules: [{ expression: "0 9 * * 1-5", timezone: browserTimeZone() }] }
+                  : { trigger: v },
+              )
+            }
             options={[
               { value: "manual", label: "Manual" },
               { value: "webhook", label: "Webhook" },
@@ -169,9 +176,14 @@ function TypeFields({
             ]}
           />
           {data.trigger === "schedule" && (
-            <Field id={id("cron")} label="Expresión cron" hint="min hora día mes día-semana · ej. 0 9 * * 1-5">
-              <Input id={id("cron")} value={str(data.cron)} onChange={(e) => onChange({ cron: e.target.value })} className="font-mono" />
-            </Field>
+            <>
+              <CronTriggerEditor
+                idPrefix={idPrefix}
+                value={Array.isArray(data.schedules) ? (data.schedules as CronScheduleRow[]) : []}
+                onChange={(schedules) => onChange({ schedules })}
+              />
+              <p className="text-xs text-fg-muted">Solo se programa mientras el flujo está activo. Se ejecuta la versión vigente en cada momento.</p>
+            </>
           )}
           {data.trigger === "webhook" && (
             <p className="text-xs text-fg-muted">Genera la URL y el token del webhook en «Disparadores» después de guardar el flujo.</p>

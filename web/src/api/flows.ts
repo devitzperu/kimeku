@@ -7,6 +7,12 @@ export type ExecutionSummary = Schemas["ExecutionSummary"]
 export type ExecutionDetail = Schemas["ExecutionDetail"]
 export type NodeExecution = Schemas["NodeExecution"]
 export type FlowDiff = Schemas["FlowDiff"]
+export type ExecutionListItem = Schemas["ExecutionListItem"]
+export type CronPreview = Schemas["CronPreview"]
+export type CronSchedule = Schemas["CronSchedule"]
+
+/** Filtros de la lista global de ejecuciones. */
+export type ExecutionFilters = { status?: string; flowId?: string; processId?: string }
 
 /**
  * Versiones de un flow. En el OpenAPI, `VersionSummary`/`VersionDetail` colisionan con los de
@@ -24,6 +30,8 @@ export const flowKeys = {
   diff: (id: string, from: number, to: number) => ["flows", "diff", id, from, to] as const,
   executions: (id: string, status?: string) => ["flows", "executions", id, status ?? null] as const,
   execution: (id: string) => ["flows", "execution", id] as const,
+  allExecutions: (f: ExecutionFilters) => ["flows", "all-executions", f.status ?? null, f.flowId ?? null, f.processId ?? null] as const,
+  cronPreview: (expression: string, timezone: string) => ["flows", "cron-preview", expression, timezone] as const,
 }
 
 export function useFlowList(processId?: string) {
@@ -76,7 +84,44 @@ export function useFlowExecutions(id: string, status?: string) {
   })
 }
 
-const ACTIVE_EXEC = new Set(["PENDING", "RUNNING", "WAITING_INPUT"])
+export const ACTIVE_EXEC = new Set(["PENDING", "RUNNING", "WAITING_INPUT"])
+
+/** Intervalo de refresco de la lista global mientras haya ejecuciones en curso. */
+export const EXECUTIONS_REFRESH_MS = 5000
+
+/** Ejecuciones de todos los flows visibles (`GET /api/flow-executions`), más recientes primero. */
+export function useAllExecutions(filters: ExecutionFilters) {
+  return useInfiniteQuery({
+    queryKey: flowKeys.allExecutions(filters),
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        api.GET("/api/flow-executions", {
+          params: { query: { status: filters.status, flowId: filters.flowId, processId: filters.processId, limit: 50, cursor: pageParam } },
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    // Mientras alguna siga en curso, se refresca sola.
+    refetchInterval: (q) =>
+      q.state.data?.pages.some((p) => p.items.some((e) => ACTIVE_EXEC.has(e.status))) ? EXECUTIONS_REFRESH_MS : false,
+  })
+}
+
+/**
+ * Próximas 3 ejecuciones de una expresión cron (`POST /api/flows/cron-preview`), calculadas
+ * en el servidor. Con `expression` vacía no consulta.
+ */
+export function useCronPreview(expression: string, timezone: string) {
+  const expr = expression.trim().replace(/\s+/g, " ")
+  return useQuery({
+    queryKey: flowKeys.cronPreview(expr, timezone),
+    queryFn: () => unwrap(api.POST("/api/flows/cron-preview", { body: { expression: expr, timezone } })),
+    enabled: expr.length > 0,
+    retry: false,
+    staleTime: 30_000,
+    meta: { silentError: true },
+  })
+}
 
 export function useExecution(id: string) {
   return useQuery({

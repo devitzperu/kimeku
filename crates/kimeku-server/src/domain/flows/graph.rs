@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
 
+use super::cron::{self, CronConfig, MAX_CRON_TRIGGERS};
+
 pub const MAX_NODES: usize = 200;
 pub const MAX_EDGES: usize = 400;
 pub const MAX_ID_LEN: usize = 100;
@@ -87,22 +89,49 @@ pub struct Edge {
     pub label: Option<String>,
 }
 
-/// Disparador declarado del flow (informativo; el webhook usa su propio token).
+/// Disparador declarado del flow (formato estricto; campos desconocidos = error).
+///
+/// - `{"type": "manual"}`: ejecución manual (`POST /flows/{id}/run`). Informativo: la
+///   ejecución manual siempre está disponible para quien puede ejecutar el flow.
+/// - `{"type": "webhook"}`: informativo; el webhook se habilita con su propio token.
+/// - `{"type": "cron", "config": {"expression", "timezone"}}`: el planificador encola una
+///   ejecución en cada ocurrencia mientras el flow está activo (ver `cron` y
+///   `jobs::flow_scheduler`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Trigger {
-    #[serde(rename = "type")]
-    pub trigger_type: TriggerType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<Map<String, Value>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TriggerType {
+#[serde(tag = "type", rename_all = "lowercase", try_from = "RawTrigger")]
+pub enum Trigger {
     Manual,
     Webhook,
-    Cron,
+    Cron { config: CronConfig },
+}
+
+/// Forma de entrada de [`Trigger`]: con `serde(tag)` las variantes sin datos aceptarían
+/// campos extra, así que se valida aquí (solo `type` y, para `cron`, `config`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrigger {
+    #[serde(rename = "type")]
+    trigger_type: String,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+impl TryFrom<RawTrigger> for Trigger {
+    type Error = String;
+    fn try_from(r: RawTrigger) -> Result<Self, Self::Error> {
+        match (r.trigger_type.as_str(), r.config) {
+            ("manual", None) => Ok(Trigger::Manual),
+            ("webhook", None) => Ok(Trigger::Webhook),
+            ("manual" | "webhook", Some(_)) => {
+                Err(format!("el disparador {} no admite config", r.trigger_type))
+            }
+            ("cron", Some(c)) => serde_json::from_value(c)
+                .map(|config| Trigger::Cron { config })
+                .map_err(|e| format!("config de cron no válida: {e}")),
+            ("cron", None) => Err("el disparador cron necesita config.expression".into()),
+            (other, _) => Err(format!("tipo de disparador desconocido: {other}")),
+        }
+    }
 }
 
 // ───────────────────────── data por tipo ─────────────────────────
@@ -484,6 +513,26 @@ pub fn parse(nodes: &Value, edges: &Value, triggers: &Value) -> Result<Graph, Gr
     for rn in raw_nodes {
         nodes.push(parse_node(rn)?);
     }
+    // Forma canónica de los cron (espacios normalizados, zona por defecto UTC).
+    let triggers = triggers
+        .into_iter()
+        .map(|t| match t {
+            Trigger::Cron { config } => {
+                let tz = config.timezone.trim();
+                Trigger::Cron {
+                    config: CronConfig {
+                        expression: cron::normalize_expression(&config.expression),
+                        timezone: if tz.is_empty() {
+                            cron::DEFAULT_TIMEZONE.into()
+                        } else {
+                            tz.into()
+                        },
+                    },
+                }
+            }
+            other => other,
+        })
+        .collect();
     let g = Graph {
         nodes,
         edges,
@@ -750,21 +799,17 @@ fn validate(g: &Graph) -> Result<(), GraphError> {
     if g.triggers.len() > MAX_TRIGGERS {
         return err(format!("máximo {MAX_TRIGGERS} disparadores"));
     }
+    let mut cron_keys = HashSet::new();
     for t in &g.triggers {
-        if let Some(c) = &t.config {
-            if Value::Object(c.clone()).to_string().len() > 4096 {
-                return err("configuración de disparador demasiado grande");
-            }
-            // Los secretos nunca se guardan en la definición (el webhook usa su propio token).
-            if c.keys().any(|k| {
-                matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "token" | "secret" | "password"
-                )
-            }) {
-                return err("los disparadores no pueden contener tokens ni secretos");
+        if let Trigger::Cron { config } = t {
+            let s = cron::parse(&config.expression, &config.timezone).map_err(GraphError)?;
+            if !cron_keys.insert(s.key()) {
+                return err(format!("disparador cron repetido: {}", s.expression));
             }
         }
+    }
+    if cron_keys.len() > MAX_CRON_TRIGGERS {
+        return err(format!("máximo {MAX_CRON_TRIGGERS} disparadores cron"));
     }
     let mut ids = HashSet::new();
     for n in &g.nodes {

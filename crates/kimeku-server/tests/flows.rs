@@ -794,6 +794,8 @@ async fn openapi_documents_flow_routes() {
         "/api/flows/{id}/diff",
         "/api/flows/{id}/webhook-token",
         "/api/flows/{id}/run",
+        "/api/flows/cron-preview",
+        "/api/flow-executions",
         "/api/flow-executions/{id}",
         "/api/flow-executions/{id}/nodes/{node_id}/complete",
         "/api/webhooks/flows/{id}",

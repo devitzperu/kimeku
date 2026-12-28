@@ -16,7 +16,7 @@ export const EXECUTION_STATUSES = [
   { value: "FAILED", label: "Falló" },
   { value: "CANCELLED", label: "Cancelado" },
 ]
-const TRIGGER_LABEL: Record<string, string> = { manual: "manual", webhook: "webhook", cron: "programado", schedule: "programado" }
+export const TRIGGER_LABEL: Record<string, string> = { manual: "manual", api: "API", webhook: "webhook", cron: "programado (cron)" }
 
 export function FlowExecutions({ flowId }: { flowId: string }) {
   const [status, setStatus] = React.useState<string | undefined>()

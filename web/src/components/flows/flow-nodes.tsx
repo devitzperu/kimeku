@@ -25,7 +25,12 @@ const s = (v: unknown) => (typeof v === "string" ? v : "")
 export function subtitleFor(type: FlowNodeType, d: FlowNodeData): string | null {
   switch (type) {
     case "start":
-      return d.trigger === "webhook" ? "webhook" : d.trigger === "schedule" ? `programado ${s(d.cron)}` : "manual"
+      if (d.trigger === "schedule") {
+        const rows = Array.isArray(d.schedules) ? (d.schedules as { expression?: unknown }[]) : []
+        const first = s(rows[0]?.expression)
+        return `programado ${first}${rows.length > 1 ? ` (+${rows.length - 1})` : ""}`.trim()
+      }
+      return d.trigger === "webhook" ? "webhook" : "manual"
     case "http_request":
       return s(d.url) ? `${s(d.method) || "GET"} ${s(d.url).slice(0, 32)}` : null
     case "delay":

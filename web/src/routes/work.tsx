@@ -36,6 +36,16 @@ export function createWorkRoutes(appRoute: AppRoute) {
     validateSearch: (s: Record<string, unknown>): { processId?: string } => ({ processId: optionalString(s.processId) }),
     component: lazyRouteComponent(() => import("@/pages/flows-list"), "FlowsListPage"),
   })
+  const flowExecutions = createRoute({
+    getParentRoute: () => appRoute,
+    path: "/flows/ejecuciones",
+    validateSearch: (s: Record<string, unknown>): { status?: string; flowId?: string; processId?: string } => ({
+      status: optionalString(s.status),
+      flowId: optionalString(s.flowId),
+      processId: optionalString(s.processId),
+    }),
+    component: lazyRouteComponent(() => import("@/pages/work/flows-executions"), "FlowsExecutionsPage"),
+  })
   const flowNew = createRoute({
     getParentRoute: () => appRoute,
     path: "/flows/nuevo",
@@ -98,6 +108,7 @@ export function createWorkRoutes(appRoute: AppRoute) {
     procesos,
     proceso,
     flows,
+    flowExecutions,
     flowNew,
     flow,
     flowExecution,

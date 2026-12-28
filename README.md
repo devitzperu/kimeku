@@ -22,7 +22,7 @@ Kimeku es un único binario (servidor web + herramientas de administración) que
 - **Trazabilidad**: cada cambio (contenido, jerarquía u orden) de procesos, flows, bitácora, historial, todos, archivos y usuarios queda en `activity_log` con autor y fecha. Cada entidad tiene su línea de tiempo y los administradores ven la auditoría de toda la organización.
 - **Bitácora** de decisiones e incidencias ligadas a procesos, con versiones.
 - **Historial de ejecuciones** de procesos: pasos con inicio, fin u omisión, comentarios y adjuntos.
-- **Flows**: editor visual con versiones, diff y restauración. Un motor los ejecuta nodo a nodo (`start`, `end`, `set`, `condition`, `delay`, `http_request`, `human_task`, `note`) con registro por nodo. Se disparan a mano o por webhook; las tareas humanas esperan a que una persona las complete.
+- **Flows**: editor visual con versiones, diff y restauración. Un motor los ejecuta nodo a nodo (`start`, `end`, `set`, `condition`, `delay`, `http_request`, `human_task`, `note`) con registro por nodo. Se disparan a mano, por webhook o con programaciones cron (5 campos y zona horaria IANA, mínimo cada minuto, hasta 10 por flow); las tareas humanas esperan a que una persona las complete. La página *Flujos → Ejecuciones* lista las ejecuciones de todos los flows.
 - **Todos** (actividades del día a día) con transiciones con motivo, recurrencia RRULE, alarmas Web Push y vista de equipo según el organigrama.
 - **Organización**: áreas con miembros, organigrama, clientes y tags.
 - **Portal de clientes** (rol `CLIENT`): cada cliente ve en tiempo real (SSE) solo lo que se comparte con él.
@@ -98,7 +98,7 @@ Prioridad, de menor a mayor: valores por defecto → `kimeku.toml` (ajustes no s
 | `session_ttl_hours` | `336` (14 días) | Vida de una sesión |
 | `trusted_proxies` | `[]` | Proxies inversos de confianza (CIDR). Solo desde ellos se lee la IP del cliente en `X-Forwarded-For`/`Forwarded`. En variable de entorno, separados por comas |
 | `enable_docs` | `true` | Sirve `/docs` y `/api/openapi.json` |
-| `disable_scheduler` | `false` | Desactiva las tareas programadas (alarmas, limpieza, cola de flows) |
+| `disable_scheduler` | `false` | Desactiva las tareas programadas (alarmas, limpieza, cola y planificador cron de flows) |
 | `log_format` | `pretty` | `pretty` o `json` |
 | `gitlab_base_url`, `github_base_url`, `github_api_url` | — | GitLab autoalojado o GitHub Enterprise |
 | `vapid_subject` | — | Contacto para Web Push (`mailto:` o `https://`) |
@@ -159,6 +159,7 @@ kimeku secrets reencrypt --restart
 - Especificación: `/api/openapi.json`. Referencia interactiva: `/docs` (servida desde el binario, sin CDN). Ambas se desactivan con `enable_docs = false`.
 - Autenticación por API key: cabecera `X-API-Key: kmk_<prefijo>_<secreto>` (o `Authorization: Bearer kmk_...`).
 - Webhook de flows: `POST /api/webhooks/flows/{id}` con el token en la cabecera `X-Kimeku-Webhook-Token`.
+- Disparadores cron de flows: `{"type": "cron", "config": {"expression": "0 9 * * 1-5", "timezone": "America/Lima"}}` en `triggers`; `POST /api/flows/cron-preview` devuelve las 3 próximas ejecuciones. Las zonas horarias se leen de la base IANA del sistema (paquete `tzdata`).
 - Salud: `/api/healthz` y `/api/readyz`.
 
 ## Seguridad

@@ -5,6 +5,10 @@
 //! crear/editar/activar/token = EDITOR+ que puede editar el proceso; borrar = ADMIN;
 //! ejecutar/cancelar/completar tarea humana = `Execute` (EDITOR+ que ve el proceso).
 //! Un flow no visible responde 404.
+//!
+//! Disparadores cron: se validan al guardar (`domain::flows::cron`) y su programación
+//! (`flow_cron_triggers`) se sincroniza en la misma transacción al crear, editar, restaurar,
+//! activar y desactivar; el planificador es `jobs::flow_scheduler`.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -20,6 +24,7 @@ use utoipa_axum::routes;
 
 use crate::activity::{self, Entry};
 use crate::auth::Auth;
+use crate::domain::flows::cron::{self, CronConfig};
 use crate::domain::flows::diff::{CollectionDiff, diff_collection};
 use crate::domain::flows::graph::{self, MAX_NAME_LEN};
 use crate::domain::flows::limiter::WindowLimiter;
@@ -58,6 +63,8 @@ pub fn reset_run_rate_limit() {
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_flows, create_flow))
+        .routes(routes!(cron_preview))
+        .routes(routes!(list_all_executions))
         .routes(routes!(get_flow, update_flow, delete_flow))
         .routes(routes!(activate_flow))
         .routes(routes!(deactivate_flow))
@@ -100,11 +107,25 @@ pub struct FlowDetail {
     pub nodes: Value,
     #[schema(value_type = Vec<Object>)]
     pub edges: Value,
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Vec<graph::Trigger>)]
     pub triggers: Value,
     pub version_note: Option<String>,
     pub created_by: Option<String>,
     pub updated_by: Option<String>,
+    /// Programación de los disparadores cron (vacío si no hay).
+    pub cron_schedules: Vec<CronSchedule>,
+}
+
+/// Estado de un disparador cron.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct CronSchedule {
+    pub expression: String,
+    pub timezone: String,
+    /// Próxima ejecución programada (RFC 3339); `null` si el flow está desactivado.
+    pub next_run_at: Option<String>,
+    /// Última ocurrencia encolada.
+    pub last_scheduled_for: Option<String>,
 }
 
 impl From<FlowRow> for FlowSummary {
@@ -139,6 +160,7 @@ impl From<FlowRow> for FlowDetail {
             version_note: note,
             created_by: cb,
             updated_by: ub,
+            cron_schedules: vec![],
         }
     }
 }
@@ -170,8 +192,10 @@ pub struct CreateFlow {
     pub nodes: Value,
     #[schema(value_type = Vec<Object>)]
     pub edges: Value,
+    /// Disparadores: `{"type":"manual"}`, `{"type":"webhook"}` o
+    /// `{"type":"cron","config":{"expression","timezone"}}` (máx. 10).
     #[serde(default)]
-    #[schema(value_type = Option<Vec<Object>>)]
+    #[schema(value_type = Option<Vec<graph::Trigger>>)]
     pub triggers: Value,
     pub note: Option<String>,
 }
@@ -184,8 +208,10 @@ pub struct UpdateFlow {
     pub nodes: Value,
     #[schema(value_type = Vec<Object>)]
     pub edges: Value,
+    /// Disparadores: `{"type":"manual"}`, `{"type":"webhook"}` o
+    /// `{"type":"cron","config":{"expression","timezone"}}` (máx. 10).
     #[serde(default)]
-    #[schema(value_type = Option<Vec<Object>>)]
+    #[schema(value_type = Option<Vec<graph::Trigger>>)]
     pub triggers: Value,
     /// Nota del cambio (queda en el historial de versiones).
     pub note: Option<String>,
@@ -277,7 +303,7 @@ pub struct ExecutionSummary {
     pub flow_version: i32,
     /// PENDING | RUNNING | WAITING_INPUT | COMPLETED | FAILED | CANCELLED
     pub status: String,
-    /// webhook | manual | api
+    /// manual | api | webhook | cron
     pub triggered_by: String,
     pub triggered_by_user: Option<String>,
     pub error: Option<String>,
@@ -286,6 +312,50 @@ pub struct ExecutionSummary {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub created_at: String,
+    /// Ocurrencia cron que la originó (solo `triggeredBy = cron`).
+    pub scheduled_for: Option<String>,
+}
+
+/// Ejecución en la lista global, con el flow y el proceso.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionListItem {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub summary: ExecutionSummary,
+    pub flow_name: String,
+    pub process_id: String,
+    pub process_title: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalExecutionList {
+    pub items: Vec<ExecutionListItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct ListAllExecutionsQuery {
+    /// PENDING | RUNNING | WAITING_INPUT | COMPLETED | FAILED | CANCELLED
+    pub status: Option<String>,
+    pub flow_id: Option<String>,
+    pub process_id: Option<String>,
+    /// 1-200 (por defecto 50).
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronPreview {
+    /// Expresión normalizada.
+    pub expression: String,
+    pub timezone: String,
+    /// Las 3 próximas ejecuciones (RFC 3339, UTC).
+    pub next_runs: Vec<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
@@ -398,6 +468,23 @@ fn change_summary(before: &FlowRow, g: &graph::Graph, name: &str) -> (Value, boo
     )
 }
 
+/// Detalle del flow con la programación de sus disparadores cron.
+async fn detail(conn: &mut sqlx::PgConnection, flow: FlowRow) -> AppResult<FlowDetail> {
+    let schedules: Vec<CronSchedule> = sqlx::query_as(concat!(
+        "SELECT expression, timezone, ",
+        ts!("next_run_at"),
+        " AS next_run_at, ",
+        ts!("last_scheduled_for"),
+        " AS last_scheduled_for FROM flow_cron_triggers WHERE flow_id = $1 ORDER BY created_at, trigger_key"
+    ))
+    .bind(&flow.id)
+    .fetch_all(conn)
+    .await?;
+    let mut d: FlowDetail = flow.into();
+    d.cron_schedules = schedules;
+    Ok(d)
+}
+
 // ───────────────────────── definiciones ─────────────────────────
 
 #[utoipa::path(
@@ -504,10 +591,11 @@ async fn create_flow(
             },
         )
         .await?;
+        store::sync_cron_triggers(&mut tx, &id, jiff::Timestamp::now()).await?;
         let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
             .await?
             .ok_or(AppError::NotFound)?;
-        Ok((StatusCode::CREATED, Json(flow.into())))
+        Ok((StatusCode::CREATED, Json(detail(&mut tx, flow).await?)))
     }
     .await;
     finish_tx(tx, r).await
@@ -525,7 +613,7 @@ async fn get_flow(
 ) -> AppResult<Json<FlowDetail>> {
     let mut conn = state.pool.acquire().await?;
     let (flow, _) = authorize_flow(&mut conn, &p, &id, Action::Read, Lock::None).await?;
-    Ok(Json(flow.into()))
+    Ok(Json(detail(&mut conn, flow).await?))
 }
 
 /// Aplica un nuevo contenido: guarda la versión actual en el historial y crea la siguiente.
@@ -616,11 +704,12 @@ async fn update_flow(
                 json!({}),
             )
             .await?;
+            store::sync_cron_triggers(&mut tx, &id, jiff::Timestamp::now()).await?;
         }
         let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
             .await?
             .ok_or(AppError::NotFound)?;
-        Ok(Json(flow.into()))
+        Ok(Json(detail(&mut tx, flow).await?))
     }
     .await;
     finish_tx(tx, r).await
@@ -695,11 +784,12 @@ async fn set_active(
                 },
             )
             .await?;
+            store::sync_cron_triggers(&mut tx, id, jiff::Timestamp::now()).await?;
         }
         let flow = store::load_flow(&mut tx, &p.org_id, id, Lock::None)
             .await?
             .ok_or(AppError::NotFound)?;
-        Ok(flow.into())
+        detail(&mut tx, flow).await
     }
     .await;
     finish_tx(tx, r).await
@@ -911,10 +1001,11 @@ async fn restore_version(
             json!({"restoredFrom": version}),
         )
         .await?;
+        store::sync_cron_triggers(&mut tx, &id, jiff::Timestamp::now()).await?;
         let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
             .await?
             .ok_or(AppError::NotFound)?;
-        Ok(Json(flow.into()))
+        Ok(Json(detail(&mut tx, flow).await?))
     }
     .await;
     finish_tx(tx, r).await
@@ -1090,7 +1181,24 @@ const EXEC_COLUMNS: &str = concat!(
     ts!("finished_at"),
     " AS finished_at, ",
     ts!("created_at"),
-    " AS created_at"
+    " AS created_at, ",
+    ts!("scheduled_for"),
+    " AS scheduled_for"
+);
+
+/// Igual que [`EXEC_COLUMNS`] con el alias `e` (consultas con JOIN).
+const EXEC_COLUMNS_E: &str = concat!(
+    "e.id, e.flow_id, e.flow_version, e.status, e.triggered_by, e.triggered_by_user, e.error, e.attempts, ",
+    ts!("e.run_after"),
+    " AS run_after, ",
+    ts!("e.started_at"),
+    " AS started_at, ",
+    ts!("e.finished_at"),
+    " AS finished_at, ",
+    ts!("e.created_at"),
+    " AS created_at, ",
+    ts!("e.scheduled_for"),
+    " AS scheduled_for"
 );
 
 const VALID_EXEC_STATUS: &[&str] = &[
@@ -1143,6 +1251,100 @@ async fn list_executions(
         None
     };
     Ok(Json(ExecutionList { items, next_cursor }))
+}
+
+/// Ejecuciones de todos los flows que el usuario puede leer. La autorización está en la
+/// consulta y replica `can(Read, Flow)`: interno (no `CLIENT`) de la organización y proceso
+/// visible (ADMIN, proceso sin áreas, miembro de alguna de sus áreas o autor del proceso).
+#[utoipa::path(
+    get, path = "/flow-executions", tag = "flows",
+    params(ListAllExecutionsQuery),
+    responses((status = 200, body = GlobalExecutionList), (status = 400), (status = 401), (status = 403))
+)]
+async fn list_all_executions(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Query(q): Query<ListAllExecutionsQuery>,
+) -> AppResult<Json<GlobalExecutionList>> {
+    can(
+        &p,
+        Action::Read,
+        &Resource::Kind {
+            org_id: p.org_id.clone(),
+            kind: Kind::Flow,
+        },
+    )?;
+    if let Some(s) = &q.status
+        && !VALID_EXEC_STATUS.contains(&s.as_str())
+    {
+        return Err(AppError::bad_request("estado no válido"));
+    }
+    let limit = page_limit(q.limit);
+    let sql = format!(
+        "SELECT {EXEC_COLUMNS_E}, f.name AS flow_name, f.process_id, p.title AS process_title
+           FROM flow_executions e
+           JOIN flow_definitions f ON f.id = e.flow_id AND f.org_id = e.org_id
+           JOIN processes p ON p.id = f.process_id AND p.org_id = f.org_id
+          WHERE e.org_id = $1
+            AND $2::bool
+            AND ($3::text IS NULL OR e.status = $3)
+            AND ($4::text IS NULL OR e.flow_id = $4)
+            AND ($5::text IS NULL OR f.process_id = $5)
+            AND ($6::text IS NULL OR e.id < $6)
+            AND ($7::bool
+                 OR NOT EXISTS (SELECT 1 FROM process_areas pa WHERE pa.process_id = f.process_id)
+                 OR EXISTS (SELECT 1 FROM process_areas pa WHERE pa.process_id = f.process_id AND pa.area_id = ANY($8))
+                 OR p.created_by = $9)
+          ORDER BY e.id DESC LIMIT $10"
+    );
+    let mut items: Vec<ExecutionListItem> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&p.org_id)
+        .bind(p.role.is_internal())
+        .bind(&q.status)
+        .bind(&q.flow_id)
+        .bind(&q.process_id)
+        .bind(&q.cursor)
+        .bind(p.is_admin())
+        .bind(&p.area_ids)
+        .bind(&p.user_id)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await?;
+    let next_cursor = if items.len() as i64 > limit {
+        items.truncate(limit as usize);
+        items.last().map(|e| e.summary.id.clone())
+    } else {
+        None
+    };
+    Ok(Json(GlobalExecutionList { items, next_cursor }))
+}
+
+/// Valida una expresión cron y devuelve sus 3 próximas ejecuciones (no guarda nada).
+#[utoipa::path(
+    post, path = "/flows/cron-preview", tag = "flows",
+    request_body = CronConfig,
+    responses((status = 200, body = CronPreview), (status = 400), (status = 401), (status = 403))
+)]
+async fn cron_preview(Auth(p): Auth, Json(body): Json<CronConfig>) -> AppResult<Json<CronPreview>> {
+    can(
+        &p,
+        Action::Read,
+        &Resource::Kind {
+            org_id: p.org_id.clone(),
+            kind: Kind::Flow,
+        },
+    )?;
+    let s = cron::parse(&body.expression, &body.timezone).map_err(AppError::BadRequest)?;
+    let next_runs = s
+        .next_runs(jiff::Timestamp::now(), 3)
+        .into_iter()
+        .map(cron::rfc3339)
+        .collect();
+    Ok(Json(CronPreview {
+        expression: s.expression,
+        timezone: s.timezone,
+        next_runs,
+    }))
 }
 
 /// Carga una ejecución y verifica `action` sobre su flow (404 si no es visible).

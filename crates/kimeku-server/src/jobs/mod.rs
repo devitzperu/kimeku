@@ -3,6 +3,7 @@
 
 pub mod alarms;
 pub mod files_gc;
+pub mod flow_scheduler;
 pub mod flow_worker;
 pub mod sessions_gc;
 
@@ -11,6 +12,7 @@ use crate::AppState;
 pub fn spawn_all(state: AppState) {
     alarms::spawn(state.clone());
     files_gc::spawn(state.clone());
+    flow_scheduler::spawn(state.clone());
     flow_worker::spawn(state.clone());
     sessions_gc::spawn(state.clone());
 }
