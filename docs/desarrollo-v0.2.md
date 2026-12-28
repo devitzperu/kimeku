@@ -1,7 +1,7 @@
 # Desarrollo de Kimeku 0.2 (Rust + React)
 
 Guía de convenciones para quien trabaje en la nueva versión (personas y agentes).
-La v0.1.x (Next.js) sigue en `src/`, `prisma/` y `bin/` hasta alcanzar paridad; **no se modifica**.
+La v0.1.x (Next.js) se retiró del repositorio el 28-12-2026; su código sigue en la rama `main` y en el historial de git. La 0.2 empieza desde cero.
 La 0.2 empieza desde cero: **no es compatible con la 0.1.x ni migra sus datos** (decisión del 28-12-2026). No añadir código de compatibilidad (formatos `bcrypt`, `dia_`, `enc:v1:`, ids `cuid`, rutas `/api/v1`): el código de la v0.1 es solo referencia de funcionalidad.
 
 ## Estructura

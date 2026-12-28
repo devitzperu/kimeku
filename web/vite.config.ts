@@ -23,7 +23,7 @@ export default defineConfig({
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
-  // PostCSS vacío: evita que Vite use el postcss.config.mjs de la v0.1 (raíz del repo).
+  // PostCSS vacío: Tailwind 4 va por @tailwindcss/vite; no buscar postcss.config.* hacia arriba.
   // Tailwind 4 va por @tailwindcss/vite.
   css: { postcss: {} },
   build: {

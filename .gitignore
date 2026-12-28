@@ -13,10 +13,6 @@
 # testing
 /coverage
 
-# next.js
-/.next/
-/out/
-
 # production
 /build
 
@@ -34,18 +30,12 @@ yarn-error.log*
 .env
 .env.local
 .env*.local
-# do commit example
-!.env.example
 
 # uploads
 /uploads
 
-# vercel
-.vercel
-
 # typescript
 *.tsbuildinfo
-next-env.d.ts
 
 # claude
 .claude
