@@ -8,7 +8,7 @@
  * - `credentials: "same-origin"` (cookie de sesión `kimeku_session`, HttpOnly).
  * - En POST/PUT/PATCH/DELETE envía `X-CSRF-Token`. El token vive solo en memoria y sale de
  *   `GET /api/auth/me` (o de la respuesta de login). Si falta, se pide antes de enviar.
- * - 403 en una petición que modifica datos: se renueva el token y se reintenta UNA vez
+ * - 403 (`csrf_invalid` o `forbidden`) en una petición que modifica datos: se renueva el token y se reintenta UNA vez
  *   (el servidor rechaza un CSRF inválido antes de ejecutar el handler, así que reintentar es seguro).
  * - 401: se avisa al manejador de "sin sesión" (por defecto redirige a /login?next=...).
  * - Errores con forma `{"error":{"code","message"}}` → `ApiError`.
@@ -17,13 +17,14 @@ import createClient from "openapi-fetch"
 import type { components, paths } from "./schema"
 
 export type Schemas = components["schemas"]
-export type Me = Schemas["Me"]
-export type Role = Schemas["Role"]
+/** Roles del panel. El esquema los expone como `string`; aquí los acotamos. */
+export type Role = "ADMIN" | "EDITOR" | "VIEWER" | "CLIENT"
+export type Me = Omit<Schemas["MeResponse"], "role"> & { role: Role }
 
 const CSRF_HEADER = "X-CSRF-Token"
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 /** Rutas donde un 401 es una respuesta esperada y no debe redirigir. */
-const NO_REDIRECT_PATHS = ["/api/auth/me", "/api/auth/login", "/api/invitations/"]
+const NO_REDIRECT_PATHS = ["/api/auth/me", "/api/auth/login", "/api/auth/invitations/"]
 
 export class ApiError extends Error {
   readonly status: number
@@ -159,9 +160,9 @@ export async function kimekuFetch(input: RequestInfo | URL, init?: RequestInit):
 
   if (res.status === 403 && unsafe && retryCopy) {
     const err = await readApiError(res)
-    // El servidor responde `forbidden` tanto para CSRF inválido como para falta de permiso;
-    // reintentamos una sola vez con un token renovado.
-    if (err.code === "forbidden" || err.code.startsWith("csrf")) {
+    // El servidor responde `csrf_invalid` (o `forbidden` en versiones anteriores, que no
+    // distinguían CSRF de falta de permiso); reintentamos una sola vez con un token renovado.
+    if (err.code === "forbidden" || err.code === "csrf_invalid") {
       const fresh = await refreshCsrfToken()
       if (fresh && fresh !== token) res = await send(retryCopy, fresh)
     }
@@ -187,10 +188,10 @@ export async function kimekuFetch(input: RequestInfo | URL, init?: RequestInit):
 }
 
 function isAnonymousEndpoint(path: string): boolean {
-  return path === "/api/auth/login" || path.startsWith("/api/invitations/")
+  return path === "/api/auth/login" || path.startsWith("/api/auth/invitations/")
 }
 function isSessionEndpoint(path: string): boolean {
-  return path === "/api/auth/me" || path === "/api/auth/login" || /^\/api\/invitations\/[^/]+\/accept$/.test(path)
+  return path === "/api/auth/me" || path === "/api/auth/login" || /^\/api\/auth\/invitations\/[^/]+\/accept$/.test(path)
 }
 
 // ── Clientes ───────────────────────────────────────────────────────────

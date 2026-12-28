@@ -124,14 +124,14 @@ export function FileUpload({
           {files.map((f) => (
             <li key={f.id} className="flex items-center gap-2 rounded-md border border-border bg-elevated px-3 py-2 text-sm">
               {iconFor(f.mimeType)}
-              <span className="flex-1 truncate">{f.filename}</span>
-              <span className="font-mono text-[10px] uppercase tracking-wider text-fg-subtle">{humanSize(f.size)}</span>
+              <span className="flex-1 truncate">{f.originalName}</span>
+              <span className="font-mono text-[10px] uppercase tracking-wider text-fg-subtle">{humanSize(f.sizeBytes)}</span>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon-sm"
                 onClick={() => onFilesChange(files.filter((x) => x.id !== f.id))}
-                aria-label={`Quitar ${f.filename}`}
+                aria-label={`Quitar ${f.originalName}`}
                 disabled={disabled}
               >
                 <X className="h-3 w-3" />

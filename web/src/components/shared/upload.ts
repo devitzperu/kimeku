@@ -1,6 +1,6 @@
 import { ApiError, apiFetch, type Schemas } from "@/api/client"
 
-export type UploadedFile = Schemas["FileInfo"]
+export type UploadedFile = Schemas["UploadedFile"]
 
 /** URL para mostrar/descargar un archivo subido. */
 export function fileUrl(id: string): string {

@@ -34,7 +34,7 @@ describe("cliente API", () => {
 
   it("envía X-CSRF-Token en peticiones que modifican datos y no en GET", async () => {
     setCsrfToken("tok-1")
-    handler = () => json(200, { hits: [] })
+    handler = () => json(200, { results: [] })
     await api.GET("/api/search", { params: { query: { q: "ab" } } })
     handler = () => new Response(null, { status: 204 })
     await api.POST("/api/auth/logout")
@@ -45,7 +45,7 @@ describe("cliente API", () => {
   })
 
   it("pide el token a /api/auth/me si aún no lo tiene", async () => {
-    handler = (req) => (new URL(req.url).pathname === "/api/auth/me" ? json(200, ME) : json(201, { id: "f1", filename: "a.txt", mimeType: "text/plain", size: 1 }))
+    handler = (req) => (new URL(req.url).pathname === "/api/auth/me" ? json(200, ME) : json(201, { id: "f1", originalName: "a.txt", mimeType: "text/plain", sizeBytes: 1 }))
     await apiFetch("/api/files", { method: "POST", body: "contenido" })
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["GET /api/auth/me", "POST /api/files"])
     expect(calls[1]?.csrf).toBe("tok-1")
@@ -62,7 +62,7 @@ describe("cliente API", () => {
         ? json(200, { ...ME, csrfToken: "nuevo" })
         : json(403, { error: { code: "forbidden", message: "acceso denegado" } })
     }
-    const res = await api.POST("/api/invitations/{token}/accept", {
+    const res = await api.POST("/api/auth/invitations/{token}/accept", {
       params: { path: { token: "t" } },
       body: { name: "Ana", password: "una-clave-larga" },
     })
@@ -73,6 +73,27 @@ describe("cliente API", () => {
     expect(posts[1]?.body).toBe(posts[0]?.body)
     expect(JSON.parse(posts[1]!.body!)).toEqual({ name: "Ana", password: "una-clave-larga" })
     expect(getCsrfToken()).toBe("nuevo")
+  })
+
+  it("también reintenta ante el código csrf_invalid", async () => {
+    setCsrfToken("viejo")
+    handler = (req) => {
+      const path = new URL(req.url).pathname
+      if (path === "/api/auth/me") return json(200, { ...ME, csrfToken: "nuevo" })
+      return req.headers.get("X-CSRF-Token") === "nuevo"
+        ? new Response(null, { status: 204 })
+        : json(403, { error: { code: "csrf_invalid", message: "token CSRF no válido" } })
+    }
+    const res = await api.DELETE("/api/tags/{id}", { params: { path: { id: "t1" } } })
+    expect(res.response.status).toBe(204)
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.csrf)).toEqual(["viejo", "nuevo"])
+  })
+
+  it("no reintenta un 403 con otro código (p. ej. falta de scope)", async () => {
+    setCsrfToken("tok-1")
+    handler = () => json(403, { error: { code: "insufficient_scope", message: "sin permiso" } })
+    await expect(apiFetch("/api/files", { method: "POST", body: "x" })).rejects.toMatchObject({ status: 403 })
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1)
   })
 
   it("no reintenta en bucle si el 403 persiste (falta de permiso real)", async () => {
@@ -121,7 +142,7 @@ describe("cliente API", () => {
     let seen: RequestCredentials | undefined
     handler = (req) => {
       seen = req.credentials
-      return json(200, { hits: [] })
+      return json(200, { results: [] })
     }
     await api.GET("/api/search", { params: { query: { q: "abc" } } })
     expect(seen).toBe("same-origin")

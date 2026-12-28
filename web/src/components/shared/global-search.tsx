@@ -15,7 +15,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 
 type SearchHit = Schemas["SearchHit"]
-type SearchHitType = Schemas["SearchHitType"]
+type SearchHitType = "process" | "flow" | "todo" | "bitacora" | "historial" | "client"
 
 const DEBOUNCE_MS = 300
 
@@ -28,8 +28,12 @@ const TYPE_META: Record<SearchHitType, { label: string; icon: LucideIcon; href: 
   client: { label: "Clientes", icon: Building2, href: (id) => `/clientes/${id}` },
 }
 
+const isKnownType = (t: string): t is SearchHitType => t in TYPE_META
+
+/** Enlace del resultado: el que da el servidor si es una ruta interna; si no, el de su tipo. */
 export function hitHref(hit: SearchHit): string {
-  return TYPE_META[hit.type].href(encodeURIComponent(hit.id))
+  if (hit.href.startsWith("/") && !hit.href.startsWith("//")) return hit.href
+  return isKnownType(hit.type) ? TYPE_META[hit.type].href(encodeURIComponent(hit.id)) : "/"
 }
 
 function useDebounced<T>(value: T, ms: number): T {
@@ -44,7 +48,7 @@ function useDebounced<T>(value: T, ms: number): T {
 function groupHits(hits: SearchHit[]): [SearchHitType, SearchHit[]][] {
   const map = new Map<SearchHitType, SearchHit[]>()
   for (const h of hits) {
-    if (!(h.type in TYPE_META)) continue
+    if (!isKnownType(h.type)) continue
     map.set(h.type, [...(map.get(h.type) ?? []), h])
   }
   return [...map.entries()]
@@ -60,7 +64,7 @@ export function GlobalSearch() {
 
   const { data, isFetching } = useQuery({
     queryKey: ["search", q],
-    queryFn: ({ signal }) => unwrap(api.GET("/api/search", { params: { query: { q, limit: 20 } }, signal })),
+    queryFn: ({ signal }) => unwrap(api.GET("/api/search", { params: { query: { q } }, signal })),
     enabled,
     staleTime: 15_000,
   })
@@ -82,7 +86,7 @@ export function GlobalSearch() {
     void navigate({ to: href })
   }
 
-  const hits = enabled ? (data?.hits ?? []) : []
+  const hits = enabled ? (data?.results ?? []) : []
   const typing = query.trim() !== q
   const loading = enabled && (isFetching || typing) && hits.length === 0
 
@@ -154,7 +158,7 @@ export function GlobalSearch() {
                     <meta.icon className="text-fg-subtle shrink-0" aria-hidden />
                     <div className="flex min-w-0 flex-col">
                       <span className="truncate">{hit.title}</span>
-                      {hit.subtitle && <span className="truncate text-xs text-fg-subtle">{hit.subtitle}</span>}
+                      {hit.snippet && <Snippet html={hit.snippet} />}
                     </div>
                   </CommandItem>
                 ))}
@@ -164,5 +168,36 @@ export function GlobalSearch() {
         </CommandList>
       </CommandDialog>
     </>
+  )
+}
+
+const ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'", "&#x2F;": "/" }
+const decode = (s: string) => s.replace(/&(?:amp|lt|gt|quot|#39|#x27|#x2F);/g, (m) => ENTITIES[m] ?? m)
+
+/** Partes del fragmento del servidor (HTML escapado salvo `<mark>`), sin usar innerHTML. */
+export function snippetParts(html: string): { text: string; mark: boolean }[] {
+  const out: { text: string; mark: boolean }[] = []
+  let mark = false
+  for (const piece of html.split(/(<mark>|<\/mark>)/)) {
+    if (piece === "<mark>") mark = true
+    else if (piece === "</mark>") mark = false
+    else if (piece) out.push({ text: decode(piece), mark })
+  }
+  return out
+}
+
+function Snippet({ html }: { html: string }) {
+  return (
+    <span className="truncate text-xs text-fg-subtle">
+      {snippetParts(html).map((p, i) =>
+        p.mark ? (
+          <mark key={i} className="rounded-xs bg-accent-subtle px-0.5 text-accent">
+            {p.text}
+          </mark>
+        ) : (
+          <React.Fragment key={i}>{p.text}</React.Fragment>
+        ),
+      )}
+    </span>
   )
 }

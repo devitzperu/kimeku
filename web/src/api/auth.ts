@@ -1,18 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, ApiError, type Me, type Role, setCsrfToken, unwrap } from "./client"
+import { api, ApiError, type Me, type Role, type Schemas, setCsrfToken, unwrap } from "./client"
 
 export const meQueryKey = ["auth", "me"] as const
 
 /** Sesión actual o `null` si no hay sesión (401). */
 export async function fetchMe(): Promise<Me | null> {
   try {
-    const me = await unwrap(api.GET("/api/auth/me"))
-    setCsrfToken(me.csrfToken)
+    const me = toMe(await unwrap(api.GET("/api/auth/me")))
+    setCsrfToken(me.csrfToken ?? null)
     return me
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) return null
     throw err
   }
+}
+
+/** Normaliza la respuesta de sesión (`MeResponse.role` llega como texto). */
+export function toMe(raw: Schemas["MeResponse"]): Me {
+  return { ...raw, role: raw.role as Role }
 }
 
 export function useMe() {
@@ -27,10 +32,10 @@ export function homeForRole(role: Role): string {
 export function useLogin() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (body: { email: string; password: string }) => unwrap(api.POST("/api/auth/login", { body })),
+    mutationFn: async (body: { email: string; password: string }) => toMe(await unwrap(api.POST("/api/auth/login", { body }))),
     meta: { silentError: true },
     onSuccess: (me) => {
-      setCsrfToken(me.csrfToken)
+      setCsrfToken(me.csrfToken ?? null)
       qc.setQueryData(meQueryKey, me)
     },
   })

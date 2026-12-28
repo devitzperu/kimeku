@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { Loader2, MailX } from "lucide-react"
 import * as z from "zod/mini"
-import { homeForRole, meQueryKey } from "@/api/auth"
+import { homeForRole, meQueryKey, toMe } from "@/api/auth"
 import { api, ApiError, setCsrfToken, unwrap } from "@/api/client"
 import { errorMessage } from "@/api/query"
 import { EmptyState } from "@/components/layout/empty-state"
@@ -38,17 +38,17 @@ export function InvitePage() {
 
   const invitation = useQuery({
     queryKey: ["invitation", token],
-    queryFn: () => unwrap(api.GET("/api/invitations/{token}", { params: { path: { token } } })),
+    queryFn: () => unwrap(api.GET("/api/auth/invitations/{token}", { params: { path: { token } } })),
     retry: false,
     meta: { silentError: true },
   })
 
   const accept = useMutation({
-    mutationFn: (body: { name: string; password: string }) =>
-      unwrap(api.POST("/api/invitations/{token}/accept", { params: { path: { token } }, body })),
+    mutationFn: async (body: { name: string; password: string }) =>
+      toMe(await unwrap(api.POST("/api/auth/invitations/{token}/accept", { params: { path: { token } }, body }))),
     meta: { silentError: true },
     onSuccess: (me) => {
-      setCsrfToken(me.csrfToken)
+      setCsrfToken(me.csrfToken ?? null)
       qc.setQueryData(meQueryKey, me)
       void navigate({ to: homeForRole(me.role), replace: true })
     },
@@ -108,8 +108,9 @@ export function InvitePage() {
           <p className="font-mono text-[10px] uppercase tracking-widest text-fg-subtle">◆ Invitación</p>
           <h1 className="font-semibold text-2xl tracking-tight">Crea tu cuenta</h1>
           <p className="text-sm text-fg-muted">
-            {inv.invitedBy ? `${inv.invitedBy} te invitó` : "Te invitaron"} a {inv.orgName ?? "Kimeku"} como{" "}
-            <strong className="text-fg">{ROLE_LABEL[inv.role]}</strong>.
+            Te invitaron a {inv.organizationName || "Kimeku"} como{" "}
+            <strong className="text-fg">{ROLE_LABEL[inv.role as keyof typeof ROLE_LABEL] ?? inv.role}</strong>
+            {inv.clientName ? <> del cliente {inv.clientName}</> : null}.
           </p>
         </div>
         <form onSubmit={onSubmit} className="space-y-4" noValidate>

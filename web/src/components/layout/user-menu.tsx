@@ -2,7 +2,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { LogOut, ShieldCheck, User as UserIcon } from "lucide-react"
 import { useLogout } from "@/api/auth"
 import type { Me } from "@/api/client"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -41,7 +41,6 @@ export function UserMenu({ me, showProfile = true }: { me: Me; showProfile?: boo
       <DropdownMenuTrigger asChild>
         <Button variant="ghost" size="icon" aria-label="Menú de usuario">
           <Avatar className="h-7 w-7">
-            {me.image && <AvatarImage src={me.image} alt="" />}
             <AvatarFallback className="bg-accent-subtle text-accent text-xs">{initials(me.name)}</AvatarFallback>
           </Avatar>
         </Button>
