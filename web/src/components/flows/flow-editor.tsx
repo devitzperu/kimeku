@@ -47,6 +47,10 @@ export interface FlowEditorProps {
   onSave?: (value: FlowGraph & { name: string }) => void | Promise<unknown>
   /** Se llama en cada cambio (útil para autoguardado o tests). */
   onChange?: (value: FlowGraph) => void
+  /** Personas para asignar tareas humanas en el panel. */
+  users?: { id: string; name: string }[]
+  /** Contenido extra en la barra del editor (p. ej. selector de proceso). */
+  toolbar?: React.ReactNode
   className?: string
 }
 
@@ -66,7 +70,7 @@ function toEdges(graph: FlowGraph): Edge[] {
   return graph.edges.map((e) => ({ ...e }))
 }
 
-function FlowEditorInner({ initialName = "", initial, canEdit, onSave, onChange, className }: FlowEditorProps) {
+function FlowEditorInner({ initialName = "", initial, canEdit, onSave, onChange, users, toolbar, className }: FlowEditorProps) {
   const { screenToFlowPosition } = useReactFlow()
   const wrapperRef = React.useRef<HTMLDivElement>(null)
   const [name, setName] = React.useState(initialName)
@@ -202,8 +206,9 @@ function FlowEditorInner({ initialName = "", initial, canEdit, onSave, onChange,
             placeholder="Nombre del flujo"
             className="border-0 bg-transparent px-0 font-medium shadow-none focus-visible:ring-0"
             disabled={!canEdit}
-            maxLength={160}
+            maxLength={200}
           />
+          {toolbar}
           {dirty && (
             <output className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-warning">
               ● cambios sin guardar
@@ -321,6 +326,7 @@ function FlowEditorInner({ initialName = "", initial, canEdit, onSave, onChange,
             onChange={(patch) => patchNode(selected.id, patch)}
             onDelete={() => deleteNode(selected.id)}
             onClose={() => setSelectedId(null)}
+            users={users}
           />
         ) : (
           <div className="rounded-lg border border-dashed border-border bg-muted/30 p-4 text-center">

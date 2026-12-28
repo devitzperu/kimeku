@@ -18,6 +18,8 @@ export const NODE_META: Record<FlowNodeType, { label: string; icon: LucideIcon; 
 
 const UNIT_SHORT: Record<string, string> = { seconds: "s", minutes: "min", hours: "h", days: "d" }
 
+const OP_SHORT: Record<string, string> = { eq: "=", ne: "≠", gt: ">", lt: "<", contains: "contiene", exists: "existe" }
+
 const s = (v: unknown) => (typeof v === "string" ? v : "")
 
 export function subtitleFor(type: FlowNodeType, d: FlowNodeData): string | null {
@@ -29,11 +31,11 @@ export function subtitleFor(type: FlowNodeType, d: FlowNodeData): string | null 
     case "delay":
       return typeof d.amount === "number" ? `${d.amount} ${UNIT_SHORT[s(d.unit)] ?? "s"}` : null
     case "condition":
-      return s(d.expression) ? s(d.expression).slice(0, 32) : null
+      return s(d.path) ? `${s(d.path)} ${OP_SHORT[s(d.op)] ?? "="} ${d.op === "exists" ? "" : s(d.value)}`.trim().slice(0, 32) : null
     case "set":
       return Array.isArray(d.assignments) && d.assignments.length ? `${d.assignments.length} variable(s)` : null
     case "human_task":
-      return s(d.assignee) ? `@${s(d.assignee)}` : null
+      return s(d.assigneeRole) ? `rol ${s(d.assigneeRole)}` : s(d.assigneeUserId) ? "persona asignada" : null
     default:
       return null
   }

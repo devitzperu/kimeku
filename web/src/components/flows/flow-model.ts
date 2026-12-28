@@ -37,6 +37,18 @@ const jsonText = z.optional(
   ),
 )
 
+/** Marcador del servidor para un valor de cabecera guardado (cifrado) que no se devuelve. */
+export const REDACTED = "••••••"
+
+const headerName = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+const setKey = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const ctxPath = /^(input|vars|nodes|execution)(\.[^.\s]+)*$/
+const UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 3600, days: 86_400 } as const
+const MAX_DELAY = 7 * 86_400
+
+/** Fila de cabecera en el editor. `secret`: valor guardado en el servidor (se envía `REDACTED` para conservarlo). */
+export type HeaderRow = { name: string; value: string; secret?: boolean }
+
 export const nodeDataSchemas = {
   start: z.object({
     ...base,
@@ -46,40 +58,65 @@ export const nodeDataSchemas = {
   end: z.object({ ...base, output: jsonText }),
   set: z.object({
     ...base,
-    assignments: z._default(
-      z.array(z.object({ key: required(120, "Falta el nombre"), value: text(5000) })).check(z.maxLength(100)),
-      [],
+    assignments: z
+      .array(
+        z.object({
+          key: required(64, "Falta el nombre").check(z.regex(setKey, { error: "Nombre de variable no válido (letras, números y _)" })),
+          value: text(5000),
+        }),
+      )
+      .check(z.minLength(1, { error: "Añade al menos una variable" }), z.maxLength(50, { error: "Máximo 50 variables" })),
+  }),
+  condition: z
+    .object({
+      ...base,
+      path: required(300, "Falta el dato a comparar").check(z.regex(ctxPath, { error: "El dato empieza por input, vars, nodes o execution" })),
+      op: z._default(z.enum(["eq", "ne", "gt", "lt", "contains", "exists"]), "eq"),
+      value: z.optional(text(2000)),
+      trueLabel: z._default(text(40), "Sí"),
+      falseLabel: z._default(text(40), "No"),
+    })
+    .check(z.refine((d) => d.op === "exists" || (d.value ?? "").trim() !== "", { error: "Falta el valor con el que comparar" })),
+  delay: z
+    .object({
+      ...base,
+      amount: z._default(int(1, 1_000_000), 60),
+      unit: z._default(z.enum(["seconds", "minutes", "hours", "days"]), "seconds"),
+    })
+    .check(
+      z.refine((d) => (d.amount ?? 60) * UNIT_SECONDS[d.unit ?? "seconds"] <= MAX_DELAY, { error: "La espera máxima es de 7 días" }),
     ),
-  }),
-  condition: z.object({
-    ...base,
-    expression: required(2000, "Falta la expresión"),
-    trueLabel: z._default(text(40), "Sí"),
-    falseLabel: z._default(text(40), "No"),
-  }),
-  delay: z.object({
-    ...base,
-    amount: z._default(int(0, 1_000_000), 60),
-    unit: z._default(z.enum(["seconds", "minutes", "hours", "days"]), "seconds"),
-  }),
   http_request: z.object({
     ...base,
     method: z._default(z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]), "GET"),
-    url: required(2000, "Falta la URL").check(
-      z.refine((u) => /^https?:\/\//i.test(u) || u.includes("{{"), { error: "Debe empezar por http:// o https://" }),
+    url: required(2048, "Falta la URL").check(
+      z.refine((u) => /^https?:\/\//i.test(u), { error: "Debe empezar por http:// o https://" }),
+      z.refine((u) => !/^https?:\/\/[^/?#]*\{\{/i.test(u), { error: "El host no puede llevar plantillas {{…}}" }),
     ),
-    headers: jsonText,
-    body: z.optional(text(100_000)),
-    timeoutSeconds: z._default(int(1, 600), 30),
+    headers: z._default(
+      z
+        .array(
+          z.object({
+            name: required(200, "Falta el nombre de la cabecera").check(z.regex(headerName, { error: "Nombre de cabecera no válido" })),
+            value: text(4096),
+            secret: z.optional(z.boolean()),
+          }),
+        )
+        .check(z.maxLength(30, { error: "Máximo 30 cabeceras" })),
+      [],
+    ),
+    body: jsonText,
+    timeoutSecs: z._default(int(1, 30), 30),
+    retries: z.optional(int(0, 5)),
   }),
   human_task: z.object({
     ...base,
-    assignee: z.optional(text(200)),
-    instructions: z.optional(text(10_000)),
+    instructions: z.optional(text(20_000)),
     confirmLabel: z._default(text(40), "Continuar"),
-    dueInHours: z.optional(int(0, 24 * 365)),
+    assigneeRole: z.optional(z.enum(["ADMIN", "EDITOR"])),
+    assigneeUserId: z.optional(text(100)),
   }),
-  note: z.object({ ...base, text: z._default(text(10_000), "") }),
+  note: z.object({ ...base, text: z._default(text(20_000), "") }),
 } satisfies Record<FlowNodeType, z.ZodMiniType>
 
 export type FlowNodeData<T extends FlowNodeType = FlowNodeType> = z.input<(typeof nodeDataSchemas)[T]> & Record<string, unknown>
@@ -102,13 +139,13 @@ export function defaultData(type: FlowNodeType): FlowNodeData {
     case "end":
       return { label: NODE_LABELS.end }
     case "set":
-      return { label: NODE_LABELS.set, assignments: [] }
+      return { label: NODE_LABELS.set, assignments: [{ key: "", value: "" }] }
     case "condition":
-      return { label: NODE_LABELS.condition, expression: "", trueLabel: "Sí", falseLabel: "No" }
+      return { label: NODE_LABELS.condition, path: "", op: "eq", value: "", trueLabel: "Sí", falseLabel: "No" }
     case "delay":
       return { label: NODE_LABELS.delay, amount: 60, unit: "seconds" }
     case "http_request":
-      return { label: NODE_LABELS.http_request, method: "GET", url: "", timeoutSeconds: 30 }
+      return { label: NODE_LABELS.http_request, method: "GET", url: "", headers: [], timeoutSecs: 30 }
     case "human_task":
       return { label: NODE_LABELS.human_task, confirmLabel: "Continuar" }
     case "note":
@@ -235,7 +272,7 @@ export function validateFlow(graph: FlowGraph): FlowIssue[] {
   const starts = graph.nodes.filter((n) => n.type === "start")
   if (starts.length === 0) issues.push({ level: "error", message: "El flujo necesita un nodo de inicio" })
   if (starts.length > 1) issues.push({ level: "error", message: "Solo puede haber un nodo de inicio" })
-  if (!graph.nodes.some((n) => n.type === "end")) issues.push({ level: "warning", message: "El flujo no tiene nodo de fin" })
+  if (!graph.nodes.some((n) => n.type === "end")) issues.push({ level: "error", message: "El flujo necesita al menos un nodo de fin" })
 
   const outgoing = new Map<string, FlowEdgeJson[]>()
   const incoming = new Map<string, number>()
@@ -253,7 +290,7 @@ export function validateFlow(graph: FlowGraph): FlowIssue[] {
         issues.push({ level: "warning", message: `${name}: conecta las dos ramas (Sí y No)`, nodeId: n.id })
     }
     if (n.type !== "start" && !incoming.get(n.id))
-      issues.push({ level: "warning", message: `${name}: no tiene entradas`, nodeId: n.id })
+      issues.push({ level: "error", message: `${name}: no tiene entradas (no se alcanza desde el inicio)`, nodeId: n.id })
     if (n.type !== "end" && !(outgoing.get(n.id)?.length))
       issues.push({ level: "warning", message: `${name}: no tiene salidas`, nodeId: n.id })
   }
@@ -262,4 +299,216 @@ export function validateFlow(graph: FlowGraph): FlowIssue[] {
 
 export function newNodeId(type: FlowNodeType): string {
   return `${type}_${crypto.randomUUID().slice(0, 8)}`
+}
+
+// ── Conversión con el formato del servidor ─────────────────────────────
+//
+// El servidor valida `data` por tipo con campos estrictos (ver `crates/kimeku-server/src/domain/flows/graph.rs`):
+// - start: {label, description}; el disparador va en `triggers` del flow.
+// - end.output, set.values, condition.value y http_request.body son JSON (el editor los maneja como texto).
+// - http_request.headers es un objeto `{nombre: valor}`; los valores guardados vuelven como `REDACTED`
+//   junto con `secretHeaders`, y reenviar `REDACTED` conserva el valor cifrado.
+// - `sourceHandle` solo se admite en aristas que salen de una condición.
+
+export type ServerFlowGraph = { nodes: Record<string, unknown>[]; edges: Record<string, unknown>[]; triggers: Record<string, unknown>[] }
+
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
+const numOr = (v: unknown, d?: number): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : d)
+const dropEmpty = (o: Record<string, unknown>) => {
+  for (const k of Object.keys(o)) if (o[k] === undefined || o[k] === null || o[k] === "") delete o[k]
+  return o
+}
+
+/** JSON → texto para el editor (cadena tal cual). */
+function jsonToText(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined
+  return typeof v === "string" ? v : JSON.stringify(v, null, 2)
+}
+/** Texto del editor → JSON: si es JSON válido se envía como tal; si no, como cadena (plantilla). */
+export function textToJson(t: string | undefined): unknown {
+  if (t === undefined || t.trim() === "") return undefined
+  const s = t.trim()
+  if (/^[[{"]|^-?\d|^(true|false|null)$/.test(s)) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return t
+    }
+  }
+  return t
+}
+
+function nodeFromServer(raw: Record<string, unknown>, trigger: { type: string; cron?: string }): FlowNodeJson {
+  const type = isFlowNodeType(raw.type) ? raw.type : "note"
+  const d = (raw.data && typeof raw.data === "object" ? raw.data : {}) as Record<string, unknown>
+  const common = { label: str(d.label) ?? "", description: str(d.description) }
+  let data: FlowNodeData
+  switch (type) {
+    case "start":
+      data = { ...common, trigger: trigger.type === "cron" ? "schedule" : trigger.type === "webhook" ? "webhook" : "manual", cron: trigger.cron }
+      break
+    case "end":
+      data = { ...common, output: jsonToText(d.output) }
+      break
+    case "set": {
+      const values = d.values && typeof d.values === "object" ? (d.values as Record<string, unknown>) : {}
+      data = { ...common, assignments: Object.entries(values).map(([key, v]) => ({ key, value: jsonToText(v) ?? "" })) }
+      break
+    }
+    case "condition":
+      data = {
+        ...common,
+        path: str(d.path) ?? "",
+        op: (str(d.op) ?? "eq") as "eq",
+        value: d.value === undefined || d.value === null ? "" : typeof d.value === "string" ? d.value : JSON.stringify(d.value),
+        trueLabel: str(d.trueLabel) ?? "Sí",
+        falseLabel: str(d.falseLabel) ?? "No",
+      }
+      break
+    case "delay":
+      data = { ...common, amount: numOr(d.amount, 60), unit: (str(d.unit) ?? "seconds") as "seconds" }
+      break
+    case "http_request": {
+      const secret = new Set((Array.isArray(d.secretHeaders) ? d.secretHeaders : []).filter((x): x is string => typeof x === "string").map((x) => x.toLowerCase()))
+      const headers = d.headers && typeof d.headers === "object" ? (d.headers as Record<string, unknown>) : {}
+      data = {
+        ...common,
+        method: (str(d.method) ?? "GET") as "GET",
+        url: str(d.url) ?? "",
+        headers: Object.entries(headers).map(([name, v]) => {
+          const value = typeof v === "string" ? v : ""
+          return { name, value, secret: value === REDACTED || secret.has(name.toLowerCase()) }
+        }),
+        body: jsonToText(d.body),
+        timeoutSecs: numOr(d.timeoutSecs, 30),
+        retries: numOr(d.retries),
+      }
+      break
+    }
+    case "human_task":
+      data = {
+        ...common,
+        instructions: str(d.instructions),
+        confirmLabel: str(d.confirmLabel) ?? "Continuar",
+        assigneeRole: str(d.assigneeRole) as "ADMIN" | undefined,
+        assigneeUserId: str(d.assigneeUserId),
+      }
+      break
+    case "note":
+      data = { ...common, text: str(d.text) ?? "" }
+      break
+  }
+  const pos = (raw.position ?? {}) as { x?: unknown; y?: unknown }
+  return { id: String(raw.id), type, position: { x: toNumber(pos.x), y: toNumber(pos.y) }, data: dropEmpty(data) }
+}
+
+/** Definición del servidor (`FlowDetail` o una versión) → grafo del editor. */
+export function fromServerGraph(def: { nodes?: unknown; edges?: unknown; triggers?: unknown }): FlowGraph {
+  const triggers = Array.isArray(def.triggers) ? (def.triggers as { type?: unknown; config?: { cron?: unknown; expression?: unknown } }[]) : []
+  const first = triggers.find((t) => t.type === "cron" || t.type === "webhook") ?? triggers[0]
+  const trigger = {
+    type: typeof first?.type === "string" ? first.type : "manual",
+    cron: str(first?.config?.cron) ?? str(first?.config?.expression),
+  }
+  const nodes = (Array.isArray(def.nodes) ? def.nodes : [])
+    .filter((n): n is Record<string, unknown> => !!n && typeof n === "object" && typeof (n as { id?: unknown }).id === "string")
+    .map((n) => nodeFromServer(n, trigger))
+  const ids = new Set(nodes.map((n) => n.id))
+  const edges = (Array.isArray(def.edges) ? def.edges : [])
+    .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
+    .filter((e) => typeof e.source === "string" && typeof e.target === "string" && ids.has(e.source) && ids.has(e.target))
+    .map((e, i) => {
+      const out: FlowEdgeJson = { id: typeof e.id === "string" ? e.id : `e_${i}`, source: e.source as string, target: e.target as string }
+      if (typeof e.sourceHandle === "string") out.sourceHandle = e.sourceHandle
+      if (typeof e.label === "string" && e.label) out.label = e.label
+      return out
+    })
+  return { nodes, edges }
+}
+
+function nodeToServer(n: FlowNodeJson): Record<string, unknown> {
+  const d = n.data as Record<string, unknown>
+  const common = { label: str(d.label) || undefined, description: str(d.description) || undefined }
+  let data: Record<string, unknown>
+  switch (n.type) {
+    case "start":
+      data = { ...common }
+      break
+    case "end":
+      data = { ...common, output: textToJson(str(d.output)) }
+      break
+    case "set": {
+      const values: Record<string, unknown> = {}
+      for (const a of (Array.isArray(d.assignments) ? d.assignments : []) as { key: string; value: string }[]) {
+        if (a.key.trim()) values[a.key.trim()] = textToJson(a.value) ?? ""
+      }
+      data = { ...common, values }
+      break
+    }
+    case "condition":
+      data = {
+        ...common,
+        path: str(d.path)?.trim(),
+        op: str(d.op) ?? "eq",
+        value: d.op === "exists" ? undefined : textToJson(str(d.value)),
+        trueLabel: str(d.trueLabel) || undefined,
+        falseLabel: str(d.falseLabel) || undefined,
+      }
+      break
+    case "delay":
+      data = { ...common, amount: numOr(d.amount, 60), unit: str(d.unit) ?? "seconds" }
+      break
+    case "http_request": {
+      const headers: Record<string, string> = {}
+      for (const h of (Array.isArray(d.headers) ? d.headers : []) as HeaderRow[]) {
+        if (!h.name.trim()) continue
+        // Un secreto sin reemplazar se reenvía como `REDACTED`: el servidor conserva el valor cifrado.
+        headers[h.name.trim()] = h.secret ? REDACTED : h.value
+      }
+      data = {
+        ...common,
+        method: str(d.method) ?? "GET",
+        url: str(d.url)?.trim(),
+        headers: Object.keys(headers).length ? headers : undefined,
+        body: textToJson(str(d.body)),
+        timeoutSecs: numOr(d.timeoutSecs),
+        retries: numOr(d.retries),
+      }
+      break
+    }
+    case "human_task":
+      data = {
+        ...common,
+        instructions: str(d.instructions) || undefined,
+        confirmLabel: str(d.confirmLabel) || undefined,
+        assigneeRole: str(d.assigneeRole) || undefined,
+        assigneeUserId: str(d.assigneeUserId) || undefined,
+      }
+      break
+    case "note":
+      data = { ...common, text: str(d.text) || undefined }
+      break
+  }
+  for (const k of Object.keys(data)) if (data[k] === undefined) delete data[k]
+  return { id: n.id, type: n.type, position: n.position, data }
+}
+
+/** Grafo del editor → cuerpo de `POST/PUT /api/flows` (`nodes`, `edges`, `triggers`). */
+export function toServerGraph(g: FlowGraph): ServerFlowGraph {
+  const types = new Map(g.nodes.map((n) => [n.id, n.type]))
+  const start = g.nodes.find((n) => n.type === "start")
+  const trig = str(start?.data.trigger) ?? "manual"
+  const cron = str(start?.data.cron)?.trim()
+  const triggers: Record<string, unknown>[] =
+    trig === "schedule" ? [{ type: "cron", ...(cron ? { config: { cron } } : {}) }] : [{ type: trig === "webhook" ? "webhook" : "manual" }]
+  return {
+    nodes: g.nodes.map(nodeToServer),
+    edges: g.edges.map((e) => {
+      const out: Record<string, unknown> = { id: e.id, source: e.source, target: e.target }
+      if (types.get(e.source) === "condition" && e.sourceHandle) out.sourceHandle = e.sourceHandle
+      if (e.label) out.label = e.label
+      return out
+    }),
+    triggers,
+  }
 }

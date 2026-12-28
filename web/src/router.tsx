@@ -3,7 +3,6 @@ import {
   createRootRouteWithContext,
   createRoute,
   createRouter,
-  lazyRouteComponent,
   Outlet,
   redirect,
 } from "@tanstack/react-router"
@@ -17,6 +16,7 @@ import { ErrorPage, NotFoundPage } from "@/pages/not-found"
 import { PortalHome, PortalLayout } from "@/pages/portal"
 import { SectionPage } from "@/pages/section"
 import { SECTIONS } from "@/pages/sections"
+import { createWorkRoutes } from "@/routes/work"
 
 export type RouterContext = { queryClient: QueryClient }
 
@@ -64,6 +64,7 @@ const appRoute = createRoute({
   },
   component: AppLayout,
 })
+export type AppRoute = typeof appRoute
 
 /** Restringe una ruta a ciertos roles (el servidor vuelve a comprobarlo en cada handler). */
 const requireRole =
@@ -80,44 +81,6 @@ const page = <const P extends string>(path: P, def: (typeof SECTIONS)[keyof type
     component: () => <SectionPage def={def} />,
   })
 
-const indexRoute = page("/", SECTIONS.inicio)
-const procesosRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/procesos",
-  component: () => <SectionPage def={SECTIONS.procesos} />,
-})
-const procesoRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/procesos/$id",
-  component: () => <DetailPlaceholder def={SECTIONS.procesos} backTo="/procesos" backLabel="Procesos" />,
-})
-const bitacoraRoute = page("/bitacora", SECTIONS.bitacora)
-const bitacoraItemRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/bitacora/$id",
-  component: () => <DetailPlaceholder def={SECTIONS.bitacora} backTo="/bitacora" backLabel="Bitácora" />,
-})
-const historialRoute = page("/historial", SECTIONS.historial)
-const historialItemRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/historial/$id",
-  component: () => <DetailPlaceholder def={SECTIONS.historial} backTo="/historial" backLabel="Historial" />,
-})
-const flowsRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/flows",
-  component: lazyRouteComponent(() => import("@/pages/flows-list"), "FlowsListPage"),
-})
-const flowNewRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/flows/nuevo",
-  component: lazyRouteComponent(() => import("@/pages/flow-editor-page"), "FlowEditorPage"),
-})
-const flowRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: "/flows/$id",
-  component: lazyRouteComponent(() => import("@/pages/flow-editor-page"), "FlowEditorPage"),
-})
 const todosRoute = page("/todos", SECTIONS.todos)
 const todoRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -158,16 +121,7 @@ export const routeTree = rootRoute.addChildren([
   loginRoute,
   inviteRoute,
   appRoute.addChildren([
-    indexRoute,
-    procesosRoute,
-    procesoRoute,
-    bitacoraRoute,
-    bitacoraItemRoute,
-    historialRoute,
-    historialItemRoute,
-    flowsRoute,
-    flowNewRoute,
-    flowRoute,
+    ...createWorkRoutes(appRoute),
     todosRoute,
     todoRoute,
     areasRoute,

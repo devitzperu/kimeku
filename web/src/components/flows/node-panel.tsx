@@ -1,11 +1,11 @@
 import * as React from "react"
-import { Plus, Trash2, X } from "lucide-react"
+import { KeyRound, Plus, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { type FlowNodeData, type FlowNodeType, validateNodeData } from "./flow-model"
+import { type FlowNodeData, type FlowNodeType, type HeaderRow, REDACTED, validateNodeData } from "./flow-model"
 import { type FlowNode, NODE_META } from "./flow-nodes"
 
 type Patch = Partial<FlowNodeData>
@@ -16,10 +16,12 @@ interface NodePanelProps {
   onChange: (patch: Patch) => void
   onDelete: () => void
   onClose: () => void
+  /** Personas para asignar tareas humanas. */
+  users?: { id: string; name: string }[]
 }
 
 /** Panel lateral con el formulario del nodo seleccionado (uno por tipo). */
-export function NodePanel({ node, canEdit, onChange, onDelete, onClose }: NodePanelProps) {
+export function NodePanel({ node, canEdit, onChange, onDelete, onClose, users = [] }: NodePanelProps) {
   const type = node.type
   const meta = NODE_META[type]
   const Icon = meta.icon
@@ -61,7 +63,7 @@ export function NodePanel({ node, canEdit, onChange, onDelete, onClose }: NodePa
             maxLength={120}
           />
         </Field>
-        <TypeFields type={type} data={node.data} onChange={onChange} idPrefix={formId} />
+        <TypeFields type={type} data={node.data} onChange={onChange} idPrefix={formId} users={users} />
         {type !== "note" && (
           <Field id={`${formId}-desc`} label="Notas internas">
             <Textarea
@@ -135,16 +137,20 @@ function SelectField({
   )
 }
 
+const ANY = "__any__"
+
 function TypeFields({
   type,
   data,
   onChange,
   idPrefix,
+  users,
 }: {
   type: FlowNodeType
   data: FlowNodeData
   onChange: (p: Patch) => void
   idPrefix: string
+  users: { id: string; name: string }[]
 }) {
   const id = (s: string) => `${idPrefix}-${s}`
   switch (type) {
@@ -168,7 +174,7 @@ function TypeFields({
             </Field>
           )}
           {data.trigger === "webhook" && (
-            <p className="text-xs text-fg-muted">La URL y el token del webhook se generan al guardar el flujo.</p>
+            <p className="text-xs text-fg-muted">Genera la URL y el token del webhook en «Disparadores» después de guardar el flujo.</p>
           )}
         </>
       )
@@ -190,16 +196,37 @@ function TypeFields({
     case "condition":
       return (
         <>
-          <Field id={id("expr")} label="Expresión" hint="Variables: input, prev, vars">
-            <Textarea
-              id={id("expr")}
-              value={str(data.expression)}
-              onChange={(e) => onChange({ expression: e.target.value })}
-              placeholder="input.status == 'ok'"
+          <Field id={id("path")} label="Dato a comparar" hint="Empieza por input, vars, nodes o execution · ej. input.estado">
+            <Input
+              id={id("path")}
+              value={str(data.path)}
+              onChange={(e) => onChange({ path: e.target.value })}
+              placeholder="input.estado"
               className="font-mono text-xs"
               spellCheck={false}
             />
           </Field>
+          <div className="grid grid-cols-[130px_1fr] gap-2">
+            <SelectField
+              id={id("op")}
+              label="Operador"
+              value={str(data.op) || "eq"}
+              onValueChange={(v) => onChange({ op: v })}
+              options={[
+                { value: "eq", label: "es igual a" },
+                { value: "ne", label: "es distinto de" },
+                { value: "gt", label: "es mayor que" },
+                { value: "lt", label: "es menor que" },
+                { value: "contains", label: "contiene" },
+                { value: "exists", label: "existe" },
+              ]}
+            />
+            {data.op !== "exists" && (
+              <Field id={id("value")} label="Valor" hint='JSON o texto: 10, true, "ok"'>
+                <Input id={id("value")} value={str(data.value)} onChange={(e) => onChange({ value: e.target.value })} className="font-mono text-xs" spellCheck={false} />
+              </Field>
+            )}
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <Field id={id("t")} label="Rama verdadera">
               <Input id={id("t")} value={str(data.trueLabel)} onChange={(e) => onChange({ trueLabel: e.target.value })} />
@@ -257,18 +284,13 @@ function TypeFields({
               />
             </Field>
           </div>
-          <Field id={id("headers")} label="Cabeceras (JSON)" hint="Los secretos van en la configuración de integraciones, no aquí.">
-            <Textarea
-              id={id("headers")}
-              value={str(data.headers)}
-              onChange={(e) => onChange({ headers: e.target.value || undefined })}
-              placeholder='{"Accept": "application/json"}'
-              className="font-mono text-xs"
-              spellCheck={false}
-            />
-          </Field>
+          <HeadersField
+            value={Array.isArray(data.headers) ? (data.headers as HeaderRow[]) : []}
+            onChange={(headers) => onChange({ headers })}
+            idPrefix={idPrefix}
+          />
           {data.method !== "GET" && data.method !== undefined && (
-            <Field id={id("body")} label="Cuerpo">
+            <Field id={id("body")} label="Cuerpo (JSON)" hint="Admite plantillas: {{input.valor}}">
               <Textarea
                 id={id("body")}
                 value={str(data.body)}
@@ -279,29 +301,44 @@ function TypeFields({
               />
             </Field>
           )}
-          <Field id={id("timeout")} label="Tiempo máximo (segundos)">
-            <Input
-              id={id("timeout")}
-              type="number"
-              min={1}
-              max={600}
-              value={num(data.timeoutSeconds)}
-              onChange={(e) => onChange({ timeoutSeconds: toInt(e.target.value) })}
-            />
-          </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field id={id("timeout")} label="Tiempo máximo (s)">
+              <Input
+                id={id("timeout")}
+                type="number"
+                min={1}
+                max={30}
+                value={num(data.timeoutSecs)}
+                onChange={(e) => onChange({ timeoutSecs: toInt(e.target.value) })}
+              />
+            </Field>
+            <Field id={id("retries")} label="Reintentos">
+              <Input id={id("retries")} type="number" min={0} max={5} value={num(data.retries)} onChange={(e) => onChange({ retries: toInt(e.target.value) })} />
+            </Field>
+          </div>
         </>
       )
     case "human_task":
       return (
         <>
-          <Field id={id("assignee")} label="Responsable (persona o rol)">
-            <Input
-              id={id("assignee")}
-              value={str(data.assignee)}
-              onChange={(e) => onChange({ assignee: e.target.value || undefined })}
-              placeholder="correo@empresa.com o EDITOR"
-            />
-          </Field>
+          <SelectField
+            id={id("role")}
+            label="Quién puede completarla"
+            value={str(data.assigneeRole) || ANY}
+            onValueChange={(v) => onChange({ assigneeRole: v === ANY ? undefined : v })}
+            options={[
+              { value: ANY, label: "Cualquier editor" },
+              { value: "EDITOR", label: "Rol mínimo: Editor" },
+              { value: "ADMIN", label: "Solo administradores" },
+            ]}
+          />
+          <SelectField
+            id={id("user")}
+            label="Persona asignada (opcional)"
+            value={str(data.assigneeUserId) || ANY}
+            onValueChange={(v) => onChange({ assigneeUserId: v === ANY ? undefined : v })}
+            options={[{ value: ANY, label: "Nadie en concreto" }, ...users.map((u) => ({ value: u.id, label: u.name }))]}
+          />
           <Field id={id("instr")} label="Instrucciones">
             <Textarea
               id={id("instr")}
@@ -311,20 +348,9 @@ function TypeFields({
               className="min-h-[100px]"
             />
           </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field id={id("confirm")} label="Texto del botón">
-              <Input id={id("confirm")} value={str(data.confirmLabel)} onChange={(e) => onChange({ confirmLabel: e.target.value })} />
-            </Field>
-            <Field id={id("due")} label="Plazo (horas)">
-              <Input
-                id={id("due")}
-                type="number"
-                min={0}
-                value={num(data.dueInHours)}
-                onChange={(e) => onChange({ dueInHours: toInt(e.target.value) })}
-              />
-            </Field>
-          </div>
+          <Field id={id("confirm")} label="Texto del botón">
+            <Input id={id("confirm")} value={str(data.confirmLabel)} onChange={(e) => onChange({ confirmLabel: e.target.value })} />
+          </Field>
         </>
       )
     case "note":
@@ -385,6 +411,80 @@ function AssignmentsField({
       <Button type="button" size="sm" variant="outline" onClick={() => onChange([...value, { key: "", value: "" }])}>
         <Plus className="h-3 w-3" />
         Añadir variable
+      </Button>
+    </div>
+  )
+}
+
+/**
+ * Cabeceras de una petición HTTP. Los valores se guardan cifrados en el servidor y no se
+ * vuelven a mostrar: una cabecera guardada aparece como «secreto guardado» y se conserva
+ * (se reenvía `REDACTED`) salvo que se pulse «Reemplazar».
+ */
+export function HeadersField({ value, onChange, idPrefix }: { value: HeaderRow[]; onChange: (h: HeaderRow[]) => void; idPrefix: string }) {
+  const update = (i: number, patch: Partial<HeaderRow>) => onChange(value.map((h, j) => (j === i ? { ...h, ...patch } : h)))
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium">Cabeceras</p>
+      <p className="font-mono text-[11px] text-fg-subtle">
+        Los valores se guardan cifrados y no se vuelven a mostrar. Puedes usar plantillas: {"{{vars.token}}"}.
+      </p>
+      {value.length === 0 && <p className="text-xs text-fg-muted">Sin cabeceras.</p>}
+      <ul className="space-y-2">
+        {value.map((h, i) => (
+          <li key={i} className="grid grid-cols-[1fr_1fr_auto] items-center gap-1.5">
+            <Input
+              id={`${idPrefix}-hn${i}`}
+              aria-label={`Nombre de la cabecera ${i + 1}`}
+              value={h.name}
+              onChange={(e) => update(i, { name: e.target.value })}
+              placeholder="Authorization"
+              className="font-mono text-xs"
+              disabled={h.secret}
+            />
+            {h.secret ? (
+              <div className="flex min-w-0 items-center gap-1">
+                <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs text-fg-muted" title="Valor guardado cifrado">
+                  <KeyRound className="h-3 w-3 shrink-0" aria-hidden />
+                  secreto guardado
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => update(i, { secret: false, value: "" })}
+                  aria-label={`Reemplazar el valor de ${h.name || `la cabecera ${i + 1}`}`}
+                >
+                  Reemplazar
+                </Button>
+              </div>
+            ) : (
+              <Input
+                aria-label={`Valor de la cabecera ${i + 1}`}
+                value={h.value === REDACTED ? "" : h.value}
+                onChange={(e) => update(i, { value: e.target.value })}
+                placeholder="valor"
+                className="font-mono text-xs"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            )}
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={`Quitar cabecera ${h.name || i + 1}`}
+              onClick={() => onChange(value.filter((_, j) => j !== i))}
+            >
+              <X className="h-3 w-3" />
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <Button type="button" size="sm" variant="outline" onClick={() => onChange([...value, { name: "", value: "" }])} disabled={value.length >= 30}>
+        <Plus className="h-3 w-3" />
+        Añadir cabecera
       </Button>
     </div>
   )
