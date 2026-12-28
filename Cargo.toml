@@ -6,8 +6,6 @@ members = ["crates/*"]
 version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.101"
-license-file = "LICENSE"
-repository = "https://github.com/devitzperu/kimeku"
 publish = false
 
 [workspace.dependencies]

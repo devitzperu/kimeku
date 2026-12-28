@@ -120,7 +120,7 @@ impl EncryptionKey {
     pub fn generate_b64() -> String {
         let mut k = Zeroizing::new([0u8; 32]);
         fill_random(&mut *k);
-        STANDARD.encode(&*k)
+        STANDARD.encode(k.as_slice())
     }
 
     fn cipher(&self) -> Aes256Gcm {
@@ -166,7 +166,7 @@ impl Keyring {
         fill_random(&mut nonce);
         let ct = key
             .cipher()
-            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .encrypt(&Nonce::from(nonce), plaintext.as_bytes())
             .map_err(|_| CryptoError::Decrypt)?;
         let mut blob = Vec::with_capacity(12 + ct.len());
         blob.extend_from_slice(&nonce);
@@ -195,7 +195,10 @@ impl Keyring {
             let (nonce, ct) = blob.split_at(12);
             let pt = key
                 .cipher()
-                .decrypt(Nonce::from_slice(nonce), ct)
+                .decrypt(
+                    &Nonce::try_from(nonce).map_err(|_| CryptoError::Decrypt)?,
+                    ct,
+                )
                 .map_err(|_| CryptoError::Decrypt)?;
             return String::from_utf8(pt)
                 .map(Zeroizing::new)
@@ -224,7 +227,10 @@ impl Keyring {
         }
         let pt = key
             .cipher()
-            .decrypt(Nonce::from_slice(&iv), payload.as_ref())
+            .decrypt(
+                &Nonce::try_from(&iv[..]).map_err(|_| CryptoError::Decrypt)?,
+                payload.as_ref(),
+            )
             .map_err(|_| CryptoError::Decrypt)?;
         String::from_utf8(pt)
             .map(Zeroizing::new)
