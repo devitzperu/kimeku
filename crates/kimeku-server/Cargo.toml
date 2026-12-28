@@ -37,7 +37,10 @@ cookie.workspace = true
 hex.workspace = true
 infer.workspace = true
 rrule.workspace = true
-web-push.workspace = true
+chrono.workspace = true
+p256.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
 rust-embed.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
