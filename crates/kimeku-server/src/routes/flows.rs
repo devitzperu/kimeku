@@ -22,7 +22,7 @@ use crate::activity::{self, Entry};
 use crate::auth::Auth;
 use crate::domain::flows::diff::{CollectionDiff, diff_collection};
 use crate::domain::flows::graph::{self, MAX_NAME_LEN};
-use crate::domain::flows::store::{self, FlowRow, Lock, authorize_flow};
+use crate::domain::flows::store::{self, FlowRow, Lock, authorize_flow, finish_tx};
 use crate::domain::flows::ts;
 use crate::{AppError, AppResult, AppState};
 
@@ -443,48 +443,51 @@ async fn create_flow(
     let note = clean_note(body.note)?;
     let g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
     let mut tx = state.pool.begin().await?;
-    let info = store::load_process_info(&mut tx, &p.org_id, &body.process_id)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if can(&p, Action::Read, &Resource::Process(info.clone())).is_err() {
-        return Err(AppError::NotFound);
+    let r: AppResult<_> = async {
+        let info = store::load_process_info(&mut tx, &p.org_id, &body.process_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if can(&p, Action::Read, &Resource::Process(info.clone())).is_err() {
+            return Err(AppError::NotFound);
+        }
+        can(&p, Action::Create, &Resource::Flow { process: info })?;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO flow_definitions (org_id, process_id, name, nodes, edges, triggers, version_note, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
+        )
+        .bind(&p.org_id)
+        .bind(&body.process_id)
+        .bind(&name)
+        .bind(g.nodes_json())
+        .bind(g.edges_json())
+        .bind(g.triggers_json())
+        .bind(&note)
+        .bind(&p.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow",
+                entity_id: &id,
+                action: "created",
+                before: None,
+                after: Some(json!({
+                    "name": name, "processId": body.process_id, "version": 1,
+                    "nodes": g.nodes.len(), "edges": g.edges.len(),
+                })),
+                reason: note.as_deref(),
+            },
+        )
+        .await?;
+        let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        Ok((StatusCode::CREATED, Json(flow.into())))
     }
-    can(&p, Action::Create, &Resource::Flow { process: info })?;
-    let id: String = sqlx::query_scalar(
-        "INSERT INTO flow_definitions (org_id, process_id, name, nodes, edges, triggers, version_note, created_by, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
-    )
-    .bind(&p.org_id)
-    .bind(&body.process_id)
-    .bind(&name)
-    .bind(g.nodes_json())
-    .bind(g.edges_json())
-    .bind(g.triggers_json())
-    .bind(&note)
-    .bind(&p.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow",
-            entity_id: &id,
-            action: "created",
-            before: None,
-            after: Some(json!({
-                "name": name, "processId": body.process_id, "version": 1,
-                "nodes": g.nodes.len(), "edges": g.edges.len(),
-            })),
-            reason: note.as_deref(),
-        },
-    )
-    .await?;
-    let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(flow.into())))
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[utoipa::path(
@@ -567,32 +570,35 @@ async fn update_flow(
     let note = clean_note(body.note)?;
     let g = parse_graph(&body.nodes, &body.edges, &body.triggers)?;
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
-    if body.expected_version.is_some_and(|v| v != flow.version) {
-        return Err(AppError::Conflict(format!(
-            "el flow cambió (versión actual {})",
-            flow.version
-        )));
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
+        if body.expected_version.is_some_and(|v| v != flow.version) {
+            return Err(AppError::Conflict(format!(
+                "el flow cambió (versión actual {})",
+                flow.version
+            )));
+        }
+        let (_, changed) = change_summary(&flow, &g, &name);
+        if changed {
+            apply_new_version(
+                &mut tx,
+                &p,
+                &flow,
+                &name,
+                &g,
+                note.as_deref(),
+                "updated",
+                json!({}),
+            )
+            .await?;
+        }
+        let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        Ok(Json(flow.into()))
     }
-    let (_, changed) = change_summary(&flow, &g, &name);
-    if changed {
-        apply_new_version(
-            &mut tx,
-            &p,
-            &flow,
-            &name,
-            &g,
-            note.as_deref(),
-            "updated",
-            json!({}),
-        )
-        .await?;
-    }
-    let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    tx.commit().await?;
-    Ok(Json(flow.into()))
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[utoipa::path(
@@ -606,30 +612,33 @@ async fn delete_flow(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Delete, Lock::Update).await?;
-    sqlx::query("DELETE FROM flow_definitions WHERE id = $1 AND org_id = $2")
-        .bind(&id)
-        .bind(&p.org_id)
-        .execute(&mut *tx)
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Delete, Lock::Update).await?;
+        sqlx::query("DELETE FROM flow_definitions WHERE id = $1 AND org_id = $2")
+            .bind(&id)
+            .bind(&p.org_id)
+            .execute(&mut *tx)
+            .await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow",
+                entity_id: &id,
+                action: "deleted",
+                before: Some(json!({
+                    "name": flow.name, "processId": flow.process_id, "version": flow.version,
+                    "nodes": flow.nodes, "edges": flow.edges,
+                })),
+                after: None,
+                reason: None,
+            },
+        )
         .await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow",
-            entity_id: &id,
-            action: "deleted",
-            before: Some(json!({
-                "name": flow.name, "processId": flow.process_id, "version": flow.version,
-                "nodes": flow.nodes, "edges": flow.edges,
-            })),
-            after: None,
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+        Ok(StatusCode::NO_CONTENT)
+    }
+    .await;
+    finish_tx(tx, r).await
 }
 
 async fn set_active(
@@ -639,33 +648,36 @@ async fn set_active(
     active: bool,
 ) -> AppResult<FlowDetail> {
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, p, id, Action::Update, Lock::Update).await?;
-    if flow.active != active {
-        sqlx::query("UPDATE flow_definitions SET active = $2, updated_by = $3 WHERE id = $1")
-            .bind(id)
-            .bind(active)
-            .bind(&p.user_id)
-            .execute(&mut *tx)
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, p, id, Action::Update, Lock::Update).await?;
+        if flow.active != active {
+            sqlx::query("UPDATE flow_definitions SET active = $2, updated_by = $3 WHERE id = $1")
+                .bind(id)
+                .bind(active)
+                .bind(&p.user_id)
+                .execute(&mut *tx)
+                .await?;
+            activity::record(
+                &mut tx,
+                p,
+                Entry {
+                    entity_type: "flow",
+                    entity_id: id,
+                    action: if active { "activated" } else { "deactivated" },
+                    before: Some(json!({"active": flow.active})),
+                    after: Some(json!({"active": active})),
+                    reason: None,
+                },
+            )
             .await?;
-        activity::record(
-            &mut tx,
-            p,
-            Entry {
-                entity_type: "flow",
-                entity_id: id,
-                action: if active { "activated" } else { "deactivated" },
-                before: Some(json!({"active": flow.active})),
-                after: Some(json!({"active": active})),
-                reason: None,
-            },
-        )
-        .await?;
+        }
+        let flow = store::load_flow(&mut tx, &p.org_id, id, Lock::None)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        Ok(flow.into())
     }
-    let flow = store::load_flow(&mut tx, &p.org_id, id, Lock::None)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    tx.commit().await?;
-    Ok(flow.into())
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[utoipa::path(
@@ -842,30 +854,33 @@ async fn restore_version(
 ) -> AppResult<Json<FlowDetail>> {
     let body = body.map(|b| b.0).unwrap_or_default();
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
-    if version == flow.version {
-        return Err(AppError::bad_request("esa ya es la versión actual"));
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
+        if version == flow.version {
+            return Err(AppError::bad_request("esa ya es la versión actual"));
+        }
+        let v = load_version(&mut tx, &flow, version).await?;
+        let g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
+        let note = clean_note(body.note)?
+            .unwrap_or_else(|| format!("Restaurada desde la versión {version}"));
+        apply_new_version(
+            &mut tx,
+            &p,
+            &flow,
+            &v.summary.name,
+            &g,
+            Some(&note),
+            "restored",
+            json!({"restoredFrom": version}),
+        )
+        .await?;
+        let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        Ok(Json(flow.into()))
     }
-    let v = load_version(&mut tx, &flow, version).await?;
-    let g = parse_graph(&v.nodes, &v.edges, &v.triggers)?;
-    let note =
-        clean_note(body.note)?.unwrap_or_else(|| format!("Restaurada desde la versión {version}"));
-    apply_new_version(
-        &mut tx,
-        &p,
-        &flow,
-        &v.summary.name,
-        &g,
-        Some(&note),
-        "restored",
-        json!({"restoredFrom": version}),
-    )
-    .await?;
-    let flow = store::load_flow(&mut tx, &p.org_id, &id, Lock::None)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    tx.commit().await?;
-    Ok(Json(flow.into()))
+    .await;
+    finish_tx(tx, r).await
 }
 
 // ───────────────────────── token del webhook ─────────────────────────
@@ -881,49 +896,52 @@ async fn create_webhook_token(
     Path(id): Path<String>,
 ) -> AppResult<(StatusCode, Json<WebhookToken>)> {
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
-    let mut raw = [0u8; 32];
-    kimeku_core::crypto::fill_random(&mut raw);
-    let token = format!("kmkwh_{}", URL_SAFE_NO_PAD.encode(raw));
-    let hash = kimeku_core::crypto::sha256(token.as_bytes());
-    sqlx::query(
-        "UPDATE flow_definitions SET webhook_token_hash = $2, updated_by = $3 WHERE id = $1",
-    )
-    .bind(&id)
-    .bind(hash.as_slice())
-    .bind(&p.user_id)
-    .execute(&mut *tx)
-    .await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow",
-            entity_id: &id,
-            action: if flow.has_webhook {
-                "webhook_token_rotated"
-            } else {
-                "webhook_token_created"
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
+        let mut raw = [0u8; 32];
+        kimeku_core::crypto::fill_random(&mut raw);
+        let token = format!("kmkwh_{}", URL_SAFE_NO_PAD.encode(raw));
+        let hash = kimeku_core::crypto::sha256(token.as_bytes());
+        sqlx::query(
+            "UPDATE flow_definitions SET webhook_token_hash = $2, updated_by = $3 WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(hash.as_slice())
+        .bind(&p.user_id)
+        .execute(&mut *tx)
+        .await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow",
+                entity_id: &id,
+                action: if flow.has_webhook {
+                    "webhook_token_rotated"
+                } else {
+                    "webhook_token_created"
+                },
+                before: None,
+                after: None,
+                reason: None,
             },
-            before: None,
-            after: None,
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    let url = format!(
-        "{}/api/webhooks/flows/{id}",
-        state.config.public_url.trim_end_matches('/')
-    );
-    Ok((
-        StatusCode::CREATED,
-        Json(WebhookToken {
-            token,
-            url,
-            header: WEBHOOK_TOKEN_HEADER.into(),
-        }),
-    ))
+        )
+        .await?;
+        let url = format!(
+            "{}/api/webhooks/flows/{id}",
+            state.config.public_url.trim_end_matches('/')
+        );
+        Ok((
+            StatusCode::CREATED,
+            Json(WebhookToken {
+                token,
+                url,
+                header: WEBHOOK_TOKEN_HEADER.into(),
+            }),
+        ))
+    }
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[utoipa::path(
@@ -937,31 +955,34 @@ async fn revoke_webhook_token(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
-    if flow.has_webhook {
-        sqlx::query(
-            "UPDATE flow_definitions SET webhook_token_hash = NULL, updated_by = $2 WHERE id = $1",
-        )
-        .bind(&id)
-        .bind(&p.user_id)
-        .execute(&mut *tx)
-        .await?;
-        activity::record(
-            &mut tx,
-            &p,
-            Entry {
-                entity_type: "flow",
-                entity_id: &id,
-                action: "webhook_token_revoked",
-                before: None,
-                after: None,
-                reason: None,
-            },
-        )
-        .await?;
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Update, Lock::Update).await?;
+        if flow.has_webhook {
+            sqlx::query(
+                "UPDATE flow_definitions SET webhook_token_hash = NULL, updated_by = $2 WHERE id = $1",
+            )
+            .bind(&id)
+            .bind(&p.user_id)
+            .execute(&mut *tx)
+            .await?;
+            activity::record(
+                &mut tx,
+                &p,
+                Entry {
+                    entity_type: "flow",
+                    entity_id: &id,
+                    action: "webhook_token_revoked",
+                    before: None,
+                    after: None,
+                    reason: None,
+                },
+            )
+            .await?;
+        }
+        Ok(StatusCode::NO_CONTENT)
     }
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    .await;
+    finish_tx(tx, r).await
 }
 
 // ───────────────────────── ejecuciones ─────────────────────────
@@ -983,38 +1004,41 @@ async fn run_flow(
         return Err(AppError::PayloadTooLarge);
     }
     let mut tx = state.pool.begin().await?;
-    let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Execute, Lock::Share).await?;
-    if !flow.active {
-        return Err(AppError::Conflict("el flow está desactivado".into()));
+    let r: AppResult<_> = async {
+        let (flow, _) = authorize_flow(&mut tx, &p, &id, Action::Execute, Lock::Share).await?;
+        if !flow.active {
+            return Err(AppError::Conflict("el flow está desactivado".into()));
+        }
+        let triggered_by = if p.api_key_id.is_some() {
+            "api"
+        } else {
+            "manual"
+        };
+        let exec_id = store::enqueue(&mut tx, &flow, triggered_by, Some(&p.user_id), input).await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow_execution",
+                entity_id: &exec_id,
+                action: "created",
+                before: None,
+                after: Some(json!({
+                    "flowId": flow.id, "flowVersion": flow.version, "triggeredBy": triggered_by,
+                })),
+                reason: None,
+            },
+        )
+        .await?;
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(ExecutionCreated {
+                execution_id: exec_id,
+            }),
+        ))
     }
-    let triggered_by = if p.api_key_id.is_some() {
-        "api"
-    } else {
-        "manual"
-    };
-    let exec_id = store::enqueue(&mut tx, &flow, triggered_by, Some(&p.user_id), input).await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow_execution",
-            entity_id: &exec_id,
-            action: "created",
-            before: None,
-            after: Some(json!({
-                "flowId": flow.id, "flowVersion": flow.version, "triggeredBy": triggered_by,
-            })),
-            reason: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(ExecutionCreated {
-            execution_id: exec_id,
-        }),
-    ))
+    .await;
+    finish_tx(tx, r).await
 }
 
 const EXEC_COLUMNS: &str = concat!(
@@ -1150,47 +1174,50 @@ async fn cancel_execution(
     Path(id): Path<String>,
 ) -> AppResult<Json<ExecutionSummary>> {
     let mut tx = state.pool.begin().await?;
-    let (exec, flow) = authorize_execution(&mut tx, &p, &id, Action::Execute, true).await?;
-    if !matches!(
-        exec.status.as_str(),
-        "PENDING" | "RUNNING" | "WAITING_INPUT"
-    ) {
-        return Err(AppError::Conflict(format!(
-            "la ejecución ya terminó ({})",
-            exec.status
-        )));
+    let r: AppResult<_> = async {
+        let (exec, flow) = authorize_execution(&mut tx, &p, &id, Action::Execute, true).await?;
+        if !matches!(
+            exec.status.as_str(),
+            "PENDING" | "RUNNING" | "WAITING_INPUT"
+        ) {
+            return Err(AppError::Conflict(format!(
+                "la ejecución ya terminó ({})",
+                exec.status
+            )));
+        }
+        sqlx::query(
+            "UPDATE flow_executions SET status = 'CANCELLED', finished_at = now(),
+                    locked_by = NULL, locked_until = NULL
+              WHERE id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE flow_node_executions SET status = 'SKIPPED', error = 'ejecución cancelada', finished_at = now()
+              WHERE execution_id = $1 AND status IN ('PENDING','RUNNING','WAITING_INPUT')",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow_execution",
+                entity_id: &id,
+                action: "execution_cancelled",
+                before: Some(json!({"status": exec.status})),
+                after: Some(json!({"status": "CANCELLED", "flowId": flow.id})),
+                reason: None,
+            },
+        )
+        .await?;
+        let (exec, _) = authorize_execution(&mut tx, &p, &id, Action::Read, false).await?;
+        Ok(Json(exec))
     }
-    sqlx::query(
-        "UPDATE flow_executions SET status = 'CANCELLED', finished_at = now(),
-                locked_by = NULL, locked_until = NULL
-          WHERE id = $1",
-    )
-    .bind(&id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE flow_node_executions SET status = 'SKIPPED', error = 'ejecución cancelada', finished_at = now()
-          WHERE execution_id = $1 AND status IN ('PENDING','RUNNING','WAITING_INPUT')",
-    )
-    .bind(&id)
-    .execute(&mut *tx)
-    .await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow_execution",
-            entity_id: &id,
-            action: "execution_cancelled",
-            before: Some(json!({"status": exec.status})),
-            after: Some(json!({"status": "CANCELLED", "flowId": flow.id})),
-            reason: None,
-        },
-    )
-    .await?;
-    let (exec, _) = authorize_execution(&mut tx, &p, &id, Action::Read, false).await?;
-    tx.commit().await?;
-    Ok(Json(exec))
+    .await;
+    finish_tx(tx, r).await
 }
 
 #[utoipa::path(
@@ -1223,86 +1250,89 @@ async fn complete_human_task(
         return Err(AppError::PayloadTooLarge);
     }
     let mut tx = state.pool.begin().await?;
-    let (exec, flow) = authorize_execution(&mut tx, &p, &id, Action::Execute, true).await?;
-    let row: Option<(String, Option<Value>)> = sqlx::query_as(
-        "SELECT id, input FROM flow_node_executions
-          WHERE execution_id = $1 AND node_id = $2 AND node_type = 'human_task'
-          ORDER BY attempt DESC, id DESC LIMIT 1 FOR UPDATE",
-    )
-    .bind(&id)
-    .bind(&node_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((row_id, input)) = row else {
-        return Err(AppError::NotFound);
-    };
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT status = 'WAITING_INPUT' FROM flow_node_executions WHERE id = $1",
-    )
-    .bind(&row_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if exec.status != "WAITING_INPUT" || !waiting {
-        return Err(AppError::Conflict(
-            "la tarea no está esperando una respuesta".into(),
-        ));
-    }
-    // Asignación: usuario concreto o rol mínimo (un ADMIN siempre puede).
-    let input = input.unwrap_or(Value::Null);
-    if !p.is_admin() {
-        if let Some(uid) = input.get("assigneeUserId").and_then(Value::as_str)
-            && uid != p.user_id
-        {
-            return Err(AppError::Forbidden);
+    let r: AppResult<_> = async {
+        let (exec, flow) = authorize_execution(&mut tx, &p, &id, Action::Execute, true).await?;
+        let row: Option<(String, Option<Value>)> = sqlx::query_as(
+            "SELECT id, input FROM flow_node_executions
+              WHERE execution_id = $1 AND node_id = $2 AND node_type = 'human_task'
+              ORDER BY attempt DESC, id DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(&id)
+        .bind(&node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((row_id, input)) = row else {
+            return Err(AppError::NotFound);
+        };
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT status = 'WAITING_INPUT' FROM flow_node_executions WHERE id = $1",
+        )
+        .bind(&row_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exec.status != "WAITING_INPUT" || !waiting {
+            return Err(AppError::Conflict(
+                "la tarea no está esperando una respuesta".into(),
+            ));
         }
-        if let Some(role) = input
-            .get("assigneeRole")
-            .and_then(Value::as_str)
-            .and_then(Role::parse)
-            && p.role < role
-        {
-            return Err(AppError::Forbidden);
+        // Asignación: usuario concreto o rol mínimo (un ADMIN siempre puede).
+        let input = input.unwrap_or(Value::Null);
+        if !p.is_admin() {
+            if let Some(uid) = input.get("assigneeUserId").and_then(Value::as_str)
+                && uid != p.user_id
+            {
+                return Err(AppError::Forbidden);
+            }
+            if let Some(role) = input
+                .get("assigneeRole")
+                .and_then(Value::as_str)
+                .and_then(Role::parse)
+                && p.role < role
+            {
+                return Err(AppError::Forbidden);
+            }
         }
+        let node_output = json!({"output": output, "comment": comment, "completedBy": p.user_id});
+        sqlx::query(
+            "UPDATE flow_node_executions
+                SET status = 'COMPLETED', output = $2, completed_by = $3, finished_at = now()
+              WHERE id = $1",
+        )
+        .bind(&row_id)
+        .bind(&node_output)
+        .bind(&p.user_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE flow_executions
+                SET status = 'RUNNING', run_after = now(), locked_by = NULL, locked_until = NULL,
+                    context = jsonb_set(
+                        jsonb_set(coalesce(context, '{}'::jsonb), '{nodes}', coalesce(context->'nodes', '{}'::jsonb), true),
+                        ARRAY['nodes', $2::text], $3, true)
+              WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(&node_id)
+        .bind(&node_output)
+        .execute(&mut *tx)
+        .await?;
+        store::notify(&mut tx, &id).await?;
+        activity::record(
+            &mut tx,
+            &p,
+            Entry {
+                entity_type: "flow_execution",
+                entity_id: &id,
+                action: "human_task_completed",
+                before: None,
+                after: Some(json!({"flowId": flow.id, "nodeId": node_id})),
+                reason: comment.as_deref(),
+            },
+        )
+        .await?;
+        let (exec, _) = authorize_execution(&mut tx, &p, &id, Action::Read, false).await?;
+        Ok(Json(exec))
     }
-    let node_output = json!({"output": output, "comment": comment, "completedBy": p.user_id});
-    sqlx::query(
-        "UPDATE flow_node_executions
-            SET status = 'COMPLETED', output = $2, completed_by = $3, finished_at = now()
-          WHERE id = $1",
-    )
-    .bind(&row_id)
-    .bind(&node_output)
-    .bind(&p.user_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE flow_executions
-            SET status = 'RUNNING', run_after = now(), locked_by = NULL, locked_until = NULL,
-                context = jsonb_set(
-                    jsonb_set(coalesce(context, '{}'::jsonb), '{nodes}', coalesce(context->'nodes', '{}'::jsonb), true),
-                    ARRAY['nodes', $2::text], $3, true)
-          WHERE id = $1",
-    )
-    .bind(&id)
-    .bind(&node_id)
-    .bind(&node_output)
-    .execute(&mut *tx)
-    .await?;
-    store::notify(&mut tx, &id).await?;
-    activity::record(
-        &mut tx,
-        &p,
-        Entry {
-            entity_type: "flow_execution",
-            entity_id: &id,
-            action: "human_task_completed",
-            before: None,
-            after: Some(json!({"flowId": flow.id, "nodeId": node_id})),
-            reason: comment.as_deref(),
-        },
-    )
-    .await?;
-    let (exec, _) = authorize_execution(&mut tx, &p, &id, Action::Read, false).await?;
-    tx.commit().await?;
-    Ok(Json(exec))
+    .await;
+    finish_tx(tx, r).await
 }
