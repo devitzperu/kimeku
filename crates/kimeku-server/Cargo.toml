@@ -38,7 +38,10 @@ hex.workspace = true
 zeroize.workspace = true
 infer.workspace = true
 rrule.workspace = true
-web-push.workspace = true
+chrono.workspace = true
+p256.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
 rust-embed.workspace = true
 similar.workspace = true
 tempfile = { workspace = true, optional = true }
