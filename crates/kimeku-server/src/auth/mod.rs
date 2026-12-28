@@ -8,7 +8,13 @@
 //!   Las API keys no usan cookies, así que no necesitan CSRF; están limitadas por scopes.
 
 pub mod api_key;
+pub mod invitation;
+pub mod rate_limit;
 pub mod session;
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::ConnectInfo;
 
 use axum::extract::FromRequestParts;
 use axum::http::Method;
@@ -16,6 +22,20 @@ use axum::http::request::Parts;
 use kimeku_authz::{Principal, Role, Scope};
 
 use crate::{AppError, AppState};
+
+/// Expresión SQL que formatea una columna `timestamptz` como RFC 3339 en UTC
+/// (sqlx no decodifica `timestamptz` sin las features `time`/`chrono`).
+/// Uso: `concat!("SELECT ", rfc3339!("u.created_at"), " AS created_at FROM users u")`.
+macro_rules! rfc3339 {
+    ($col:literal) => {
+        concat!(
+            "to_char(",
+            $col,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+        )
+    };
+}
+pub(crate) use rfc3339;
 
 pub const SESSION_COOKIE: &str = "kimeku_session";
 pub const CSRF_HEADER: &str = "x-csrf-token";
@@ -58,6 +78,44 @@ impl FromRequestParts<AppState> for MaybeAuth {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         Ok(MaybeAuth(authenticate(parts, state).await?))
+    }
+}
+
+/// IP del cliente según la conexión TCP (`into_make_service_with_connect_info`).
+///
+/// No se confía en `X-Forwarded-For`: detrás de un proxy inverso todas las peticiones
+/// llegan con la IP del proxy. `None` si no hay información de conexión (tests).
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(ClientIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip()),
+        ))
+    }
+}
+
+/// User-Agent de la petición (recortado al guardarlo).
+#[derive(Debug, Clone)]
+pub struct UserAgent(pub Option<String>);
+
+impl<S: Send + Sync> FromRequestParts<S> for UserAgent {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(UserAgent(
+            parts
+                .headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.chars().take(300).collect()),
+        ))
     }
 }
 

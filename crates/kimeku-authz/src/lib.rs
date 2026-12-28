@@ -122,6 +122,29 @@ impl Scope {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|sc| sc.as_str() == s)
     }
+
+    /// Scope de solo lectura.
+    pub fn is_read(self) -> bool {
+        self.as_str().starts_with("read:")
+    }
+
+    /// ¿Puede un usuario con `role` conceder este scope a una API key propia?
+    ///
+    /// Una API key nunca da más de lo que permite el rol (además, `can` sigue
+    /// comprobando el rol en cada petición), pero se rechaza al crearla para que el
+    /// usuario vea con claridad lo que la clave podrá hacer:
+    /// - `VIEWER`: solo scopes `read:*`.
+    /// - `EDITOR`: lectura, escritura y `execute:flows`; nunca `admin`.
+    /// - `ADMIN`: todos.
+    /// - `CLIENT`: ninguno (los clientes no usan la API pública).
+    pub fn allowed_for_role(self, role: Role) -> bool {
+        match role {
+            Role::Admin => true,
+            Role::Editor => self != Scope::Admin,
+            Role::Viewer => self.is_read(),
+            Role::Client => false,
+        }
+    }
 }
 
 /// Quién hace la petición.
@@ -202,9 +225,19 @@ pub enum Resource {
         processes: Vec<ProcessInfo>,
     },
     /// Historial (ejecución manual): dueño + proceso ejecutado.
+    ///
+    /// Equivale a [`Resource::HistorialRun`] con `owner_is_subordinate = false`.
     Historial {
         process: ProcessInfo,
         owner_id: Option<String>,
+    },
+    /// Historial con datos del organigrama: además del dueño, su superior
+    /// (`owner_is_subordinate = true`: el dueño depende de quien pregunta) puede
+    /// avanzar sus pasos.
+    HistorialRun {
+        process: ProcessInfo,
+        owner_id: Option<String>,
+        owner_is_subordinate: bool,
     },
     Todo {
         org_id: String,
@@ -285,10 +318,12 @@ fn process_editable(p: &Principal, info: &ProcessInfo) -> bool {
     p.org_id == info.org_id && p.role.at_least(Role::Editor) && process_visible_internal(p, info)
 }
 
-fn scope_for(action: Action, res: &Resource) -> Option<Scope> {
+fn scope_for(p: &Principal, action: Action, res: &Resource) -> Option<Scope> {
     use Action::*;
     let write = !matches!(action, Read);
     Some(match res {
+        // Leer el propio perfil no requiere scope (p. ej. `GET /api/auth/me` con una API key).
+        Resource::User { user_id, .. } if action == Read && *user_id == p.user_id => return None,
         Resource::Process(_)
         | Resource::Kind {
             kind: Kind::Process,
@@ -320,6 +355,7 @@ fn scope_for(action: Action, res: &Resource) -> Option<Scope> {
             }
         }
         Resource::Historial { .. }
+        | Resource::HistorialRun { .. }
         | Resource::Kind {
             kind: Kind::Historial,
             ..
@@ -361,7 +397,7 @@ fn scope_for(action: Action, res: &Resource) -> Option<Scope> {
 
 fn allowed(p: &Principal, action: Action, res: &Resource) -> bool {
     // Scopes de API key
-    if let Some(scope) = scope_for(action, res)
+    if let Some(scope) = scope_for(p, action, res)
         && !p.has_scope(scope)
     {
         return false;
@@ -376,7 +412,7 @@ fn allowed(p: &Principal, action: Action, res: &Resource) -> bool {
                 // Los clientes solo listan lo suyo (las consultas filtran por client_id).
                 (Kind::Process | Kind::Todo | Kind::File, Read) => true,
                 (_, _) if p.role == Role::Client => false,
-                (Kind::Process | Kind::Flow | Kind::Bitacora | Kind::Historial, Read) => true,
+                (Kind::Flow | Kind::Bitacora | Kind::Historial, Read) => true,
                 (Kind::Process | Kind::Flow | Kind::Bitacora | Kind::Historial, Create) => {
                     p.role.at_least(Role::Editor)
                 }
@@ -420,7 +456,8 @@ fn allowed(p: &Principal, action: Action, res: &Resource) -> bool {
             let all_visible = processes.iter().all(|pi| process_visible_internal(p, pi));
             let is_author = author_id.as_deref() == Some(p.user_id.as_str());
             match action {
-                Read => all_visible,
+                // El autor siempre ve su propia bitácora.
+                Read => all_visible || is_author,
                 Update => {
                     all_visible && (p.is_admin() || (is_author && p.role.at_least(Role::Editor)))
                 }
@@ -430,22 +467,19 @@ fn allowed(p: &Principal, action: Action, res: &Resource) -> bool {
             }
         }
         Resource::Historial { process, owner_id } => {
-            if process.org_id != p.org_id || !p.role.is_internal() {
-                return false;
-            }
-            let visible = process_visible_internal(p, process);
-            let is_owner = owner_id.as_deref() == Some(p.user_id.as_str());
-            match action {
-                Read => visible,
-                Comment => visible && p.role.at_least(Role::Editor),
-                Execute | Update => {
-                    visible && (p.is_admin() || (is_owner && p.role.at_least(Role::Editor)))
-                }
-                Create => visible && p.role.at_least(Role::Editor),
-                Delete | Manage => p.is_admin(),
-                Move => false,
-            }
+            historial_allowed(p, action, process, owner_id.as_deref(), false)
         }
+        Resource::HistorialRun {
+            process,
+            owner_id,
+            owner_is_subordinate,
+        } => historial_allowed(
+            p,
+            action,
+            process,
+            owner_id.as_deref(),
+            *owner_is_subordinate,
+        ),
         Resource::Todo {
             org_id,
             owner_id,
@@ -498,6 +532,32 @@ fn allowed(p: &Principal, action: Action, res: &Resource) -> bool {
         Resource::ApiKey { org_id, owner_id } => {
             *org_id == p.org_id && p.role.is_internal() && (*owner_id == p.user_id || p.is_admin())
         }
+    }
+}
+
+/// Historial: ver si se ve el proceso (o si es propio); avanzar pasos el dueño, su
+/// superior en el organigrama o un ADMIN (siempre con rol EDITOR o superior).
+fn historial_allowed(
+    p: &Principal,
+    action: Action,
+    process: &ProcessInfo,
+    owner_id: Option<&str>,
+    owner_is_subordinate: bool,
+) -> bool {
+    use Action::*;
+    if process.org_id != p.org_id || !p.role.is_internal() {
+        return false;
+    }
+    let visible = process_visible_internal(p, process);
+    let is_owner = owner_id == Some(p.user_id.as_str());
+    let editor = p.role.at_least(Role::Editor);
+    match action {
+        Read => visible || is_owner,
+        Comment => (visible || is_owner) && editor,
+        Execute | Update => visible && editor && (p.is_admin() || is_owner || owner_is_subordinate),
+        Create => visible && editor,
+        Delete | Manage => p.is_admin(),
+        Move => false,
     }
 }
 

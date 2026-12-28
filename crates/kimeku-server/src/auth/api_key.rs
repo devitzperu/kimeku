@@ -41,20 +41,32 @@ pub fn generate() -> GeneratedKey {
     }
 }
 
-type KeyRow = (String, String, String, String, Vec<String>);
+/// `(id, org_id, user_id, hash_algo, key_hash, scopes)`
+type KeyRow = (String, String, String, String, String, Vec<String>);
+
+/// Longitud máxima aceptada de una clave (las nuevas miden 141; las de la v0, ~43).
+const MAX_KEY_LEN: usize = 300;
 
 /// Verifica una API key y devuelve el `Principal` con sus scopes.
+///
+/// - Solo claves no revocadas y no expiradas, de un usuario activo de la misma
+///   organización que la clave y con rol interno (los `CLIENT` no usan la API).
+/// - SHA-256 comparado en tiempo constante; las claves de la v0 (bcrypt) se verifican
+///   una vez y se migran a SHA-256 para no pagar bcrypt en cada petición.
 pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Principal>> {
-    if key.len() > 300 {
+    if key.len() > MAX_KEY_LEN || !key.is_ascii() {
         return Ok(None);
     }
     let row: Option<KeyRow> = if let Some(rest) = key.strip_prefix(NEW_PREFIX) {
-        let Some((p, _)) = rest.split_once('_') else {
+        let Some((p, secret)) = rest.split_once('_') else {
             return Ok(None);
         };
+        if p.len() != 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) || secret.is_empty() {
+            return Ok(None);
+        }
         let prefix = format!("{NEW_PREFIX}{p}");
         sqlx::query_as(
-            "SELECT id, user_id, hash_algo, key_hash, scopes FROM api_keys
+            "SELECT id, org_id, user_id, hash_algo, key_hash, scopes FROM api_keys
              WHERE prefix = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
         )
         .bind(prefix)
@@ -62,9 +74,10 @@ pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Princ
         .await?
     } else if key.starts_with(LEGACY_PREFIX) {
         // El prefijo de la v0 puede contener '_' (base64url): se busca por "empieza con".
+        // Incluye las ya migradas a SHA-256 (conservan su prefijo `dia_`).
         sqlx::query_as(
-            "SELECT id, user_id, hash_algo, key_hash, scopes FROM api_keys
-             WHERE hash_algo = 'bcrypt' AND starts_with($1, prefix || '_')
+            "SELECT id, org_id, user_id, hash_algo, key_hash, scopes FROM api_keys
+             WHERE starts_with(prefix, 'dia_') AND starts_with($1, prefix || '_')
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
              ORDER BY length(prefix) DESC LIMIT 1",
         )
@@ -74,17 +87,31 @@ pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Princ
     } else {
         None
     };
-    let Some((id, user_id, algo, stored, scopes)) = row else {
+    let Some((id, key_org, user_id, algo, stored, scopes)) = row else {
         return Ok(None);
     };
 
+    let computed = sha256_hex(key.as_bytes());
     let ok = match algo.as_str() {
-        "sha256" => ct_eq(sha256_hex(key.as_bytes()).as_bytes(), stored.as_bytes()),
+        "sha256" => ct_eq(computed.as_bytes(), stored.as_bytes()),
         "bcrypt" => {
             let key = key.to_owned();
-            tokio::task::spawn_blocking(move || bcrypt::verify(key, &stored).unwrap_or(false))
-                .await
-                .unwrap_or(false)
+            let ok =
+                tokio::task::spawn_blocking(move || bcrypt::verify(key, &stored).unwrap_or(false))
+                    .await
+                    .unwrap_or(false);
+            if ok {
+                // Migración transparente a SHA-256 (mismo texto de la clave).
+                sqlx::query(
+                    "UPDATE api_keys SET hash_algo = 'sha256', key_hash = $2
+                     WHERE id = $1 AND hash_algo = 'bcrypt'",
+                )
+                .bind(&id)
+                .bind(&computed)
+                .execute(pool)
+                .await?;
+            }
+            ok
         }
         _ => false,
     };
@@ -92,13 +119,37 @@ pub async fn verify(pool: &sqlx::PgPool, key: &str) -> sqlx::Result<Option<Princ
         return Ok(None);
     }
     let scopes: Vec<Scope> = scopes.iter().filter_map(|s| Scope::parse(s)).collect();
-    let principal = load_principal(pool, &user_id, Some(scopes), Some(id.clone())).await?;
-    if principal.is_some() {
-        sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE id = $1")
-            .bind(&id)
-            .execute(pool)
-            .await?;
+    let Some(principal) = load_principal(pool, &user_id, Some(scopes), Some(id.clone())).await?
+    else {
+        return Ok(None);
+    };
+    // Los usuarios CLIENT no usan la API pública; la clave y el usuario deben ser de la misma organización.
+    if !principal.role.is_internal() || principal.org_id != key_org {
+        return Ok(None);
     }
-    // Los usuarios CLIENT no usan la API pública.
-    Ok(principal.filter(|p| p.role.is_internal()))
+    // `last_used_at` con resolución de un minuto: evita una escritura por petición.
+    sqlx::query(
+        "UPDATE api_keys SET last_used_at = now()
+         WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')",
+    )
+    .bind(&id)
+    .execute(pool)
+    .await?;
+    Ok(Some(principal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_key_format() {
+        let k = generate();
+        assert!(looks_like_api_key(&k.plaintext));
+        assert_eq!(k.prefix.len(), NEW_PREFIX.len() + 8);
+        assert_eq!(k.plaintext.len(), k.prefix.len() + 1 + 128);
+        assert!(k.plaintext.starts_with(&format!("{}_", k.prefix)));
+        assert_eq!(k.hash, sha256_hex(k.plaintext.as_bytes()));
+        assert_ne!(generate().plaintext, k.plaintext);
+    }
 }
