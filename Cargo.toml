@@ -36,7 +36,6 @@ jiff = { version = "1.1.1", features = ["serde"] }
 # OpenAPI
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
 utoipa-axum = "0.3.0"
-utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 
 # Seguridad
 argon2 = "0.6.0"
