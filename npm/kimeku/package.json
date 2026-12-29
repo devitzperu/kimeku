@@ -1,0 +1,46 @@
+{
+  "name": "@devitzperu/kimeku",
+  "version": "0.2.0-dev",
+  "description": "Kimeku: actividades, procesos y flujos de tu empresa, con trazabilidad. Binario único para Linux (x64 y arm64).",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "devitzperu",
+  "homepage": "https://github.com/devitzperu/kimeku#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devitzperu/kimeku.git",
+    "directory": "npm/kimeku"
+  },
+  "bugs": {
+    "url": "https://github.com/devitzperu/kimeku/issues"
+  },
+  "keywords": [
+    "kimeku",
+    "procesos",
+    "workflow",
+    "trazabilidad",
+    "self-hosted"
+  ],
+  "bin": {
+    "kimeku": "bin/kimeku.js"
+  },
+  "files": [
+    "bin/kimeku.js",
+    "README.md",
+    "LICENSE",
+    "LICENSE_EE.md"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "optionalDependencies": {
+    "@devitzperu/kimeku-linux-x64": "0.2.0-dev",
+    "@devitzperu/kimeku-linux-arm64": "0.2.0-dev"
+  }
+}

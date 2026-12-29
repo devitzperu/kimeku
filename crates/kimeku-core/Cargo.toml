@@ -1,0 +1,31 @@
+[package]
+name = "kimeku-core"
+description = "Núcleo de Kimeku: configuración, base de datos, criptografía y utilidades compartidas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+jiff.workspace = true
+figment.workspace = true
+argon2.workspace = true
+aes-gcm.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

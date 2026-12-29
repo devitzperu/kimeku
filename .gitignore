@@ -13,10 +13,6 @@
 # testing
 /coverage
 
-# next.js
-/.next/
-/out/
-
 # production
 /build
 
@@ -34,18 +30,12 @@ yarn-error.log*
 .env
 .env.local
 .env*.local
-# do commit example
-!.env.example
 
 # uploads
 /uploads
 
-# vercel
-.vercel
-
 # typescript
 *.tsbuildinfo
-next-env.d.ts
 
 # claude
 .claude
@@ -73,3 +63,18 @@ backups/
 *.sqlite
 *.sqlite3
 *.db
+
+# ── Kimeku 0.2 (Rust + web) ──
+/target/
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+secrets.env
+secrets.env.bak-*
+kimeku.toml
+/.kimeku/
+/data/
+
+# Las migraciones SQL de la v0.2 sí se versionan
+!/migrations/
+!/migrations/*.sql

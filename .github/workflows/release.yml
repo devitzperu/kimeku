@@ -1,0 +1,183 @@
+# Release de Kimeku: solo con un tag v* (p. ej. v0.2.0 o v0.2.1-rc.1).
+#
+# 1. Comprueba que el tag coincida con la versión del workspace (Cargo.toml).
+# 2. Compila el frontend (web/dist, que se embebe en el binario).
+# 3. Ejecuta los tests en x86_64 contra PostgreSQL 18.
+# 4. Compila binarios estáticos (musl) para x86_64 y aarch64 con cargo-zigbuild.
+# 5. Publica en npm @devitzperu/kimeku-linux-{x64,arm64} y @devitzperu/kimeku (con
+#    provenance) y adjunta los binarios + SHA256SUMS a un GitHub Release.
+# Detalles y publicación manual: npm/README.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  version:
+    name: versión del tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)"
+          if [ "$tag" != "$cargo_version" ]; then
+            echo "::error::el tag v$tag no coincide con la versión de Cargo.toml ($cargo_version)"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          case "$tag" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+  web:
+    name: frontend
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest # web/package.json exige bun >= 1.5
+      - name: bun install && bun run build
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun scripts/check-dist.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  test:
+    name: tests (x86_64, PostgreSQL 18)
+    needs: version
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      KIMEKU_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --features kimeku-server/test-support
+
+  build:
+    name: binario ${{ matrix.target }}
+    needs: web
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x64
+          - target: aarch64-unknown-linux-musl
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # cargo-zigbuild usa zig como enlazador/compilador de C (aws-lc-sys, ring) para musl.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo zigbuild --release --locked -p kimeku-cli --target ${{ matrix.target }}
+      - name: comprobar el binario
+        run: |
+          bin=target/${{ matrix.target }}/release/kimeku
+          file "$bin"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          if [ "${{ matrix.arch }}" = x64 ]; then "$bin" --version; fi
+          mkdir -p dist
+          cp "$bin" "dist/kimeku-linux-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kimeku-linux-${{ matrix.arch }}
+          path: dist/kimeku-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    name: publicar (npm + GitHub Release)
+    needs: [version, test, build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write # GitHub Release
+      id-token: write # npm --provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kimeku-linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: preparar paquetes
+        env:
+          KIMEKU_BIN_X64: dist/kimeku-linux-x64
+          KIMEKU_BIN_ARM64: dist/kimeku-linux-arm64
+          REQUIRE_ALL_BINARIES: "1"
+        run: |
+          chmod +x dist/kimeku-linux-*
+          npm/scripts/prepare-release.sh "${{ needs.version.outputs.version }}"
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          tag=latest
+          if [ "${{ needs.version.outputs.prerelease }}" = true ]; then tag=next; fi
+          # Primero los binarios: el lanzador depende de ellos.
+          for pkg in kimeku-linux-x64 kimeku-linux-arm64 kimeku; do
+            (cd "npm/$pkg" && npm publish --access public --provenance --tag "$tag")
+          done
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum kimeku-linux-x64 kimeku-linux-arm64 > SHA256SUMS
+          flags=""
+          if [ "${{ needs.version.outputs.prerelease }}" = true ]; then flags="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" kimeku-linux-x64 kimeku-linux-arm64 SHA256SUMS \
+            --title "Kimeku ${{ needs.version.outputs.version }}" --generate-notes $flags

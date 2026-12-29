@@ -1,0 +1,39 @@
+[package]
+name = "kimeku-cli"
+description = "CLI de Kimeku: instalación, base de datos, secretos, API keys y servidor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kimeku"
+path = "src/main.rs"
+
+[dependencies]
+kimeku-core.workspace = true
+kimeku-server.workspace = true
+kimeku-authz.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+dialoguer.workspace = true
+indicatif.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+url.workspace = true
+jiff.workspace = true
+p256.workspace = true
+nix.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
